@@ -21,6 +21,8 @@ from typing import Any
 _ROUTED_2D_DOWN_PATTERNS = [
     re.compile(r"layers\.(\d+)\.mixer\.experts\.(\d+)\.down_proj\.weight$"),
     re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.down_proj\.weight$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.w2\.(?:weight|qweight)$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.down_proj\.(?:weight|qweight)$"),
     re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.w2\.weight$"),
     re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.w2\.(?:weight|qweight)$"),
     re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.down_proj\.(?:weight|qweight)$"),
@@ -29,6 +31,8 @@ _ROUTED_2D_DOWN_PATTERNS = [
 _ROUTED_2D_UP_PATTERNS = [
     re.compile(r"layers\.(\d+)\.mixer\.experts\.(\d+)\.up_proj\.weight$"),
     re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.up_proj\.weight$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.w1\.(?:weight|qweight)$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.up_proj\.(?:weight|qweight)$"),
     re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.w1\.weight$"),
     re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.w1\.(?:weight|qweight)$"),
     re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.up_proj\.(?:weight|qweight)$"),
@@ -37,28 +41,35 @@ _ROUTED_2D_UP_PATTERNS = [
 _ROUTED_2D_GATE_PATTERNS = [
     re.compile(r"layers\.(\d+)\.mixer\.experts\.(\d+)\.gate_proj\.weight$"),
     re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.gate_proj\.weight$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.w3\.(?:weight|qweight)$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.gate_proj\.(?:weight|qweight)$"),
     re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.w3\.weight$"),
     re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.w3\.(?:weight|qweight)$"),
     re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.gate_proj\.(?:weight|qweight)$"),
 ]
 
-_FUSED_3D_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn)\.experts\.(?:down_proj|w2)(?:\.weight)?$")
-_FUSED_3D_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn)\.experts\.(?:up_proj|w1)(?:\.weight)?$")
-_FUSED_3D_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn)\.experts\.(?:gate_proj|w3)(?:\.weight)?$")
+_FUSED_3D_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:down_proj|w2)(?:\.weight)?$")
+_FUSED_3D_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:up_proj|w1)(?:\.weight)?$")
+_FUSED_3D_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:gate_proj|w3)(?:\.weight)?$")
 
-_SHARED_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mixer|mlp|ffn)\.shared_experts?\.(?:down_proj|w2)\.weight$")
-_DENSE_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn)\.(?:down_proj|w2)\.weight$")
-_DENSE_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn)\.(?:up_proj|w1)\.weight$")
-_DENSE_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn)\.(?:gate_proj|w3)\.weight$")
+_SHARED_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mixer|mlp|ffn|block_sparse_moe)\.shared_experts?\.(?:down_proj|w2)\.weight$")
+_DENSE_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|feed_forward)\.(?:down_proj|w2)\.(?:weight|qweight)$")
+_DENSE_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|feed_forward)\.(?:up_proj|w1)\.(?:weight|qweight)$")
+_DENSE_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|feed_forward)\.(?:gate_proj|w3)\.(?:weight|qweight)$")
+
+# EXL3 / FITQ trellis layouts (e.g. model.layers.{L}.mlp.down_proj.trellis / .suh / .svh)
+_TRELLIS_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)(?:\.experts\.(\d+))?\.(?:down_proj|w2)\.trellis$")
+_TRELLIS_ANY_RE = re.compile(r"layers\.(\d+)\.(?:.*?\.)?(?:trellis|svh|suh)$")
 
 
 @dataclass
 class ModelPlan:
-    kind: str  # "moe_2d", "moe_3d", "dense", "unknown"
+    kind: str  # "moe_2d", "moe_3d", "dense", "trellis", "unknown"
     arch_family: str
     hidden_size: int | None = None
     intermediate_size: int | None = None
     activation: str = "unknown"
+    quant_format: str = "safetensors"
     # moe_2d: layer_id -> {expert_id: down_key}
     routed_down: dict[int, dict[int, str]] = field(default_factory=dict)
     routed_up: dict[tuple[int, int], str] = field(default_factory=dict)
@@ -73,6 +84,8 @@ class ModelPlan:
     dense_gate: dict[int, str] = field(default_factory=dict)
     # shared experts: layer_id -> key
     shared_down: dict[int, str] = field(default_factory=dict)
+    # exl3 / fitq trellis: layer_id -> {expert_id_or_neg1: base_prefix}
+    trellis_down: dict[int, dict[int, str]] = field(default_factory=dict)
 
     @property
     def layer_ids(self) -> list[int]:
@@ -82,6 +95,8 @@ class ModelPlan:
             return sorted(self.fused_down)
         if self.kind == "dense":
             return sorted(self.dense_down)
+        if self.kind == "trellis":
+            return sorted(self.trellis_down)
         return []
 
 
@@ -118,8 +133,24 @@ def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = N
     dense_up: dict[int, str] = {}
     dense_gate: dict[int, str] = {}
     shared_down: dict[int, str] = {}
+    trellis_down: dict[int, dict[int, str]] = {}
+    has_trellis = False
+    has_fitq_hint = False
 
     for k in weight_map:
+        if k.endswith(".trellis") or k.endswith(".suh") or k.endswith(".svh"):
+            has_trellis = True
+        if "fitq" in k.lower() or k.endswith(".trellis_scale"):
+            has_fitq_hint = True
+
+        mt = _TRELLIS_DOWN_RE.search(k)
+        if mt:
+            layer_id = int(mt.group(1))
+            exp_id = int(mt.group(2)) if mt.group(2) is not None else -1
+            prefix = k[: -len(".trellis")]
+            trellis_down.setdefault(layer_id, {})[exp_id] = prefix
+            continue
+
         if _is_scale_key(k):
             continue
 
@@ -169,7 +200,11 @@ def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = N
             dense_gate[int(mdg.group(1))] = k
             continue
 
-    if routed_down:
+    if trellis_down:
+        kind = "trellis"
+        sample_p = next(iter(next(iter(trellis_down.values())).values()))
+        family = _infer_family(model_type, sample_p)
+    elif routed_down:
         kind = "moe_2d"
         family = _infer_family(model_type, next(iter(next(iter(routed_down.values())).values())))
     elif fused_down:
@@ -182,12 +217,24 @@ def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = N
         kind = "unknown"
         family = model_type or "unknown"
 
+    q_cfg = cfg.get("quantization_config") or {}
+    q_method = str(q_cfg.get("quant_method") or "").lower()
+    if "fitq" in q_method or has_fitq_hint:
+        quant_format = "fitq"
+    elif has_trellis or "exl3" in q_method:
+        quant_format = "exl3"
+    elif q_method:
+        quant_format = q_method
+    else:
+        quant_format = "safetensors"
+
     return ModelPlan(
         kind=kind,
         arch_family=family,
         hidden_size=int(hidden) if hidden is not None else None,
         intermediate_size=int(inter) if inter is not None else None,
         activation=act,
+        quant_format=quant_format,
         routed_down=routed_down,
         routed_up=routed_up,
         routed_gate=routed_gate,
@@ -198,6 +245,7 @@ def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = N
         dense_up=dense_up,
         dense_gate=dense_gate,
         shared_down=shared_down,
+        trellis_down=trellis_down,
     )
 
 

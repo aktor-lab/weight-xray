@@ -2,26 +2,255 @@
 Zero-friction CLI entry point for weight-xray.
 
 Subcommands:
+  - audit   1-command forensic audit emitting summary.json, REPORT.md, report.html, dot_matrix.svg/.png
   - scan    Scan a Hugging Face repo ID (HTTP Range), local safetensors dir/file, or .gguf
-  - prune   Lossless / near-lossless neuron compaction (uniform or ragged)
+  - doctor  Check environment, optional dependencies, and HF auth status (no token leaked)
+  - prune   Lossless / near-lossless neuron compaction (uniform or ragged) with format-alignment guards
   - verify  Deterministic forward-pass parity check (Gaussian + heavy-tailed Laplace)
-  - report  Render Polar Studio HTML report and/or SVG card from a scan JSON
+  - report  Render Polar Studio HTML report, SVG card, and dot-matrix from a scan JSON
   - ui      Launch localhost Polar Studio Light Web UI (zero Node/npm)
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 from pathlib import Path
+import platform
 import sys
+from typing import Any
 
 from . import __version__
-from .pruner import prune_model
+from .dot_matrix import render_dot_matrix_png, render_dot_matrix_svg
+from .hf_range import GatedRepoError, RepoNotFoundError, has_hf_token
+from .pruner import FORMAT_ALIGNMENT_SPECS, prune_model
 from .render import format_terminal_report, render_html, render_svg
 from .scanner import scan_target
 from .verifier import verify_pruned_model
 from .web_ui import run_ui
+
+
+def _build_audit_summary(rep: dict[str, Any], status: str = "ok", error_msg: str | None = None) -> dict[str, Any]:
+    u = rep.get("unbiased") or {}
+    s = rep.get("summary") or {}
+    sav = rep.get("savings") or {}
+    per_layer = rep.get("per_layer") or []
+
+    worst_layers = sorted(
+        per_layer,
+        key=lambda l: (
+            float(l.get("effective_dead_neuron_pct", l.get("dead_neuron_pct", 0.0))),
+            float((l.get("near_zero") or {}).get("rms_lt_thresh_pct", 0.0)),
+            float(l.get("zero_elem_pct", 0.0)),
+        ),
+        reverse=True,
+    )[:5]
+
+    return {
+        "schema_version": "weight-xray-audit-summary/v0.2",
+        "tool_version": __version__,
+        "timestamp": rep.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+        "target": rep.get("target"),
+        "status": status,
+        "error": error_msg,
+        "source": rep.get("source"),
+        "format": rep.get("format", rep.get("kind", "unknown")),
+        "arch_family": rep.get("arch_family", "unknown"),
+        "kind": rep.get("kind", "unknown"),
+        "mode": rep.get("mode"),
+        "coverage": rep.get("coverage"),
+        "layers_total": rep.get("layers_total", 0),
+        "layers_scanned": rep.get("layers_scanned", 0),
+        "exact_dead_pct": round(float(u.get("dead_neuron_pct", 0.0)), 6),
+        "effective_dead_pct": round(float(u.get("effective_dead_neuron_pct", 0.0)), 6),
+        "near_zero_pct": round(float(u["near_zero_rms_pct"]), 6) if u.get("near_zero_rms_pct") is not None else None,
+        "zero_elem_pct": round(float(s.get("zero_elem_pct", 0.0)), 6),
+        "neg_zero_share_pct": round(float(s.get("neg_zero_share_pct", 0.0)), 4),
+        "worst_layers": [
+            {
+                "layer": l.get("layer"),
+                "dtype": l.get("dtype"),
+                "dead_neuron_pct": l.get("dead_neuron_pct"),
+                "effective_dead_neuron_pct": l.get("effective_dead_neuron_pct"),
+                "near_zero_pct": (l.get("near_zero") or {}).get("rms_lt_thresh_pct"),
+                "zero_elem_pct": l.get("zero_elem_pct"),
+            }
+            for l in worst_layers
+        ],
+        "pruning_estimate": {
+            "unaligned_gib": sav.get("unaligned_gib", 0.0),
+            "ragged_128_gib": sav.get("ragged_128_gib", 0.0),
+            "uniform_128_gib": sav.get("uniform_128_gib", 0.0),
+            "outlier_warning": sav.get("outlier_warning"),
+        },
+        "network_mb_downloaded": rep.get("network_mb_downloaded", 0.0),
+        "elapsed_sec": rep.get("elapsed_sec", 0.0),
+        "honest_catches": rep.get("honest_catches", []),
+    }
+
+
+def _render_audit_markdown(summary: dict[str, Any]) -> str:
+    lines: list[str] = [
+        f"# weight-xray Audit: {summary['target']}",
+        "",
+        f"- **Authors:** Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), Aktor Lab",
+        f"- **Status:** `{summary['status']}`",
+        f"- **Format:** `{summary['format']}` | **Arch:** `{summary['arch_family']}` (`{summary['kind']}`)",
+        f"- **Mode / Coverage:** `{summary['mode']}` (`{summary['coverage']}`) | **Layers:** {summary['layers_scanned']}/{summary['layers_total']}",
+        f"- **HTTP Range Streamed:** {summary['network_mb_downloaded']:.2f} MB (zero shards saved) | **Elapsed:** {summary['elapsed_sec']:.2f}s",
+        "",
+    ]
+    if summary["status"] != "ok":
+        lines.append("## Notes")
+        lines.append(f"- {summary.get('error') or 'Repository unavailable.'}")
+        lines.append("")
+        return "\n".join(lines) + "\n"
+
+    nz = f"{summary['near_zero_pct']:.4f}%" if summary["near_zero_pct"] is not None else "n/a"
+    pr = summary["pruning_estimate"]
+    lines.extend(
+        [
+            "## Key Metrics",
+            "",
+            "| Metric | Value |",
+            "|---|---|",
+            f"| Exact Dead Neurons | {summary['exact_dead_pct']:.4f}% |",
+            f"| Effective Dead (incl. zero scales) | {summary['effective_dead_pct']:.4f}% |",
+            f"| Near-Zero (rms < 1e-4) | {nz} |",
+            f"| Zero Elements (+0/-0) | {summary['zero_elem_pct']:.4f}% (-0 share: {summary['neg_zero_share_pct']:.1f}%) |",
+            f"| Estimated Pruning Savings (ragged-128) | {pr['ragged_128_gib']:.4f} GiB |",
+            f"| Estimated Pruning Savings (uniform-128) | {pr['uniform_128_gib']:.4f} GiB |",
+            "",
+        ]
+    )
+    if summary.get("worst_layers"):
+        lines.append("## Worst Sampled Layers")
+        lines.append("")
+        lines.append("| Layer | Dtype | Dead % | Eff. Dead % | Near-Zero % | Zero Elem % |")
+        lines.append("|---|---|---:|---:|---:|---:|")
+        for l in summary["worst_layers"]:
+            lnz = f"{l['near_zero_pct']:.4f}%" if l.get("near_zero_pct") is not None else "n/a"
+            lines.append(
+                f"| L{int(l['layer']):02d} | {l['dtype']} | {float(l['dead_neuron_pct'] or 0):.4f}% | "
+                f"{float(l['effective_dead_neuron_pct'] or 0):.4f}% | {lnz} | {float(l['zero_elem_pct'] or 0):.4f}% |"
+            )
+        lines.append("")
+    if summary.get("honest_catches"):
+        lines.append("## Honest Catches")
+        lines.append("")
+        for c in summary["honest_catches"]:
+            lines.append(f"- {c}")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    status = "ok"
+    error_msg: str | None = None
+    try:
+        rep = scan_target(
+            target=args.target,
+            mode=args.mode,
+            dtype=args.dtype,
+            rms_thresh=args.rms_thresh,
+            max_gb=args.max_gb,
+            workers=args.workers,
+        )
+    except GatedRepoError as exc:
+        status = "gated"
+        error_msg = exc.hint
+        rep = {
+            "tool_version": __version__,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "target": str(args.target),
+            "status": "gated",
+            "source": "hf_http_range",
+            "format": "gated",
+            "arch_family": "unknown",
+            "kind": "gated",
+            "mode": args.mode,
+            "coverage": "none",
+            "layers_total": 0,
+            "layers_scanned": 0,
+            "summary": {},
+            "unbiased": {},
+            "savings": {},
+            "per_layer": [],
+            "honest_catches": [exc.hint],
+            "network_mb_downloaded": 0.0,
+            "elapsed_sec": 0.0,
+        }
+    except RepoNotFoundError as exc:
+        status = "not_found"
+        error_msg = exc.hint
+        rep = {
+            "tool_version": __version__,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "target": str(args.target),
+            "status": "not_found",
+            "source": "hf_http_range",
+            "format": "not_found",
+            "arch_family": "unknown",
+            "kind": "not_found",
+            "mode": args.mode,
+            "coverage": "none",
+            "layers_total": 0,
+            "layers_scanned": 0,
+            "summary": {},
+            "unbiased": {},
+            "savings": {},
+            "per_layer": [],
+            "honest_catches": [exc.hint],
+            "network_mb_downloaded": 0.0,
+            "elapsed_sec": 0.0,
+        }
+
+    rep["status"] = status
+    summary = _build_audit_summary(rep, status=status, error_msg=error_msg)
+
+    (out_dir / "scan.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "REPORT.md").write_text(_render_audit_markdown(summary), encoding="utf-8")
+    (out_dir / "report.html").write_text(render_html(rep), encoding="utf-8")
+    (out_dir / "dot_matrix.svg").write_text(render_dot_matrix_svg(rep), encoding="utf-8")
+    png_ok = render_dot_matrix_png(rep, out_dir / "dot_matrix.png")
+
+    print(
+        f"weight-xray audit [{status.upper()}] {args.target} -> {out_dir} "
+        f"(format={summary['format']}, dead={summary['effective_dead_pct']:.4f}%, "
+        f"nz={summary['near_zero_pct'] if summary['near_zero_pct'] is not None else 'n/a'}, "
+        f"png={'yes' if png_ok else 'no'})"
+    )
+    return 0
+
+
+def _cmd_doctor(_args: argparse.Namespace) -> int:
+    def _has_mod(name: str) -> str:
+        try:
+            mod = __import__(name)
+            return f"ok ({getattr(mod, '__version__', 'installed')})"
+        except ImportError:
+            return "missing (optional)"
+
+    checks = [
+        ("weight-xray", __version__),
+        ("python", platform.python_version()),
+        ("numpy", _has_mod("numpy")),
+        ("pillow (PNG cards)", _has_mod("PIL")),
+        ("safetensors (opt)", _has_mod("safetensors")),
+        ("torch (opt)", _has_mod("torch")),
+        ("HF_TOKEN configured", "yes (value hidden)" if has_hf_token() else "no (public repos only)"),
+        ("formats supported", "safetensors (BF16/F16/F32/FP8/MXFP4/NVFP4), GGUF v2/v3, EXL3, FITQ"),
+    ]
+    print("weight-xray doctor")
+    for k, v in checks:
+        print(f"  {k:22s}: {v}")
+    if _has_mod("PIL").startswith("missing"):
+        print("  hint                  : Install PNG rendering with `uv run --with pillow weight-xray audit ...`")
+    return 0
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
@@ -49,6 +278,11 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(render_svg(rep), encoding="utf-8")
         print(f"Wrote SVG:  {p}")
+    if args.dot_matrix:
+        p = Path(args.dot_matrix)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(render_dot_matrix_svg(rep), encoding="utf-8")
+        print(f"Wrote DOT:  {p}")
     return 0
 
 
@@ -63,10 +297,14 @@ def _cmd_prune(args: argparse.Namespace) -> int:
         allow_reblock=args.allow_reblock,
         dry_run=args.dry_run,
         skip_paired_check=args.skip_paired_check,
+        target_format=args.target_format,
         report_path=args.report,
     )
     tag = "DRY-RUN" if receipt["dry_run"] else "WRITTEN"
-    print(f"weight-xray prune [{tag}] layout={receipt['layout']} align={receipt['align']} mode={receipt['mode']}")
+    print(
+        f"weight-xray prune [{tag}] layout={receipt['layout']} align={receipt['align']} "
+        f"mode={receipt['mode']} target_format={receipt['format_alignment']['target_format']}"
+    )
     print(f"  Uniform saved: {receipt['uniform_saved_gib']:.6f} GiB")
     print(f"  Ragged saved:  {receipt['ragged_saved_gib']:.6f} GiB (gap: {receipt['uniform_vs_ragged_gap_pct']:.2f}%)")
     for l in receipt["layers"]:
@@ -108,7 +346,12 @@ def _cmd_report(args: argparse.Namespace) -> int:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(render_svg(rep), encoding="utf-8")
         print(f"Wrote SVG:  {p}")
-    if not args.html and not args.svg:
+    if args.dot_matrix:
+        p = Path(args.dot_matrix)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(render_dot_matrix_svg(rep), encoding="utf-8")
+        print(f"Wrote DOT:  {p}")
+    if not args.html and not args.svg and not args.dot_matrix:
         print(format_terminal_report(rep))
     return 0
 
@@ -124,8 +367,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Forensic dead-weight scanner, lossless pruner, and parity verifier for open-weight LLMs (Aktor Lab).",
         epilog=(
             "Examples:\n"
-            "  weight-xray scan nvidia/Nemotron-Labs-Cascade-3-30B-A3B --mode quick --max-gb 0.3\n"
-            "  weight-xray prune ./model --out ./model-pruned --layout uniform --dry-run\n"
+            "  weight-xray doctor\n"
+            "  weight-xray audit mistralai/Mistral-7B-Instruct-v0.3 --out ./audit-out\n"
+            "  weight-xray scan ./model.gguf --mode quick\n"
+            "  weight-xray prune ./model --out ./model-pruned --layout uniform --target-format nvfp4 --align 16 --dry-run\n"
             "  weight-xray verify ./model ./model-pruned --samples 32\n"
             "  weight-xray ui --port 8765"
         ),
@@ -133,6 +378,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--version", action="version", version=f"weight-xray {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
+
+    sp_audit = sub.add_parser("audit", help="1-command audit emitting summary.json, REPORT.md, report.html, dot_matrix.svg/.png")
+    sp_audit.add_argument("target", help="HF repo ID (org/name), local directory, .safetensors, or .gguf")
+    sp_audit.add_argument("--out", required=True, help="Output directory for audit artifacts")
+    sp_audit.add_argument("--mode", choices=("quick", "deep", "exhaustive"), default="quick")
+    sp_audit.add_argument("--dtype", choices=("auto", "bf16", "f16", "f32", "fp8", "mxfp4", "nvfp4"), default="auto")
+    sp_audit.add_argument("--rms-thresh", type=float, default=1e-4)
+    sp_audit.add_argument("--max-gb", type=float, default=0.5)
+    sp_audit.add_argument("--workers", type=int, default=8)
+    sp_audit.set_defaults(func=_cmd_audit)
+
+    sp_doc = sub.add_parser("doctor", help="Check Python, optional Pillow/torch/safetensors, and HF_TOKEN presence")
+    sp_doc.set_defaults(func=_cmd_doctor)
 
     sp_scan = sub.add_parser("scan", help="Scan a Hugging Face repo ID or local model path")
     sp_scan.add_argument("target", help="HF repo ID (org/name), local directory, .safetensors, or .gguf")
@@ -144,6 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_scan.add_argument("--json", help="Write JSON report to path")
     sp_scan.add_argument("--html", help="Write Polar Studio Light HTML report to path")
     sp_scan.add_argument("--svg", help="Write Polar Studio Light SVG summary card to path")
+    sp_scan.add_argument("--dot-matrix", help="Write Polar Studio Light 2D dot-matrix SVG to path")
     sp_scan.set_defaults(func=_cmd_scan)
 
     sp_prune = sub.add_parser("prune", help="Prune dead or near-zero neurons from a local safetensors model")
@@ -153,6 +412,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_prune.add_argument("--rms-thresh", type=float, default=1e-4)
     sp_prune.add_argument("--layout", choices=("uniform", "ragged"), default="uniform")
     sp_prune.add_argument("--align", type=int, default=128)
+    sp_prune.add_argument(
+        "--target-format",
+        choices=("auto", *sorted(FORMAT_ALIGNMENT_SPECS.keys())),
+        default="safetensors",
+        help="Validate width alignment for downstream quantization format (prune-before-quantize)",
+    )
     sp_prune.add_argument("--allow-reblock", action="store_true", help="Allow packed MXFP4/NVFP4 re-blocking")
     sp_prune.add_argument("--skip-paired-check", action="store_true", help="Allow near-zero pruning without paired up_proj/w1")
     sp_prune.add_argument("--dry-run", action="store_true", help="Report savings without writing files")
@@ -167,10 +432,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_verify.add_argument("--json", help="Write verification JSON to path")
     sp_verify.set_defaults(func=_cmd_verify)
 
-    sp_rep = sub.add_parser("report", help="Generate HTML/SVG reports from an existing scan JSON")
+    sp_rep = sub.add_parser("report", help="Generate HTML/SVG/dot-matrix reports from an existing scan JSON")
     sp_rep.add_argument("scan_json", help="Path to scan JSON file")
     sp_rep.add_argument("--html", help="Output HTML path")
     sp_rep.add_argument("--svg", help="Output SVG path")
+    sp_rep.add_argument("--dot-matrix", help="Output 2D dot-matrix SVG path")
     sp_rep.set_defaults(func=_cmd_report)
 
     sp_ui = sub.add_parser("ui", help="Launch localhost Polar Studio Light Web UI")

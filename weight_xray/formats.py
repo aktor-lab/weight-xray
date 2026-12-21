@@ -589,3 +589,129 @@ def compute_savings_breakdown(
         "outlier_warning": warning,
         "outlier_layers": outlier_layers[:8],
     }
+
+
+def _vector_to_f32(raw_bytes: bytes, dtype: str) -> np.ndarray:
+    if dtype == "F16":
+        return np.frombuffer(raw_bytes, dtype=np.float16).astype(np.float32)
+    if dtype == "BF16":
+        return bf16_u16_to_f32(np.frombuffer(raw_bytes, dtype=np.uint16))
+    if dtype == "F32":
+        return np.frombuffer(raw_bytes, dtype=np.float32).copy()
+    if dtype in ("F8_E4M3", "F8_E5M2"):
+        return _decode_fp8_to_f32(np.frombuffer(raw_bytes, dtype=np.uint8), dtype)
+    return np.frombuffer(raw_bytes, dtype=np.uint16).astype(np.float32)
+
+
+def analyze_trellis_tensor(
+    trellis_raw: bytes,
+    trellis_dtype: str,
+    trellis_shape: tuple[int, ...] | list[int],
+    svh_raw: bytes | None = None,
+    svh_dtype: str | None = None,
+    suh_raw: bytes | None = None,
+    suh_dtype: str | None = None,
+    scale_raw: bytes | None = None,
+    scale_dtype: str | None = None,
+    rms_thresh: float = 1e-4,
+) -> dict[str, Any]:
+    """
+    Inspect EXL3 / FITQ trellis-quantized linear weights.
+
+    EXL3 stores W_hat ~ diag(svh) @ H @ Q(trellis) @ H^T @ diag(suh).
+    An exact-zero svh entry zeros an entire output channel.
+    An exact-zero suh entry zeros an entire input channel.
+    All-zero trellis tiles indicate dead quantized blocks.
+    """
+    shape_t = tuple(int(s) for s in trellis_shape)
+    if trellis_dtype in ("U16", "I16"):
+        t_u = np.frombuffer(trellis_raw, dtype=np.uint16)
+    elif trellis_dtype in ("U8", "I8"):
+        t_u = np.frombuffer(trellis_raw, dtype=np.uint8)
+    elif trellis_dtype in ("U32", "I32"):
+        t_u = np.frombuffer(trellis_raw, dtype=np.uint32)
+    else:
+        t_u = np.frombuffer(trellis_raw, dtype=np.uint16)
+
+    n_words = int(t_u.size)
+    zero_words = int(np.count_nonzero(t_u == 0))
+    # View trellis as 16-element or row-aligned blocks to detect dead tiles
+    block_size = 16
+    if len(shape_t) >= 2 and shape_t[-1] >= 1:
+        block_size = int(shape_t[-1])
+    n_blocks = n_words // max(1, block_size)
+    dead_blocks = 0
+    block_norms: np.ndarray | None = None
+    if n_blocks > 0:
+        blocks = t_u[: n_blocks * block_size].reshape(n_blocks, block_size)
+        dead_blocks = int(np.count_nonzero(np.all(blocks == 0, axis=1)))
+        # Normalized bit-activity / magnitude proxy per trellis block (0.0 when dead)
+        sample_blocks = blocks[: min(n_blocks, 4096)].astype(np.float32)
+        denom = float(np.iinfo(t_u.dtype).max) if np.issubdtype(t_u.dtype, np.integer) else 1.0
+        block_norms = np.sqrt(np.mean((sample_blocks / denom) ** 2, axis=1))
+
+    svh_zeros = 0
+    svh_len = 0
+    svh_near = 0
+    if svh_raw is not None and svh_dtype is not None:
+        svh = _vector_to_f32(svh_raw, svh_dtype)
+        svh_len = int(svh.size)
+        svh_zeros = int(np.count_nonzero(svh == 0.0))
+        svh_near = int(np.count_nonzero(np.abs(svh) < rms_thresh))
+
+    suh_zeros = 0
+    suh_len = 0
+    suh_near = 0
+    if suh_raw is not None and suh_dtype is not None:
+        suh = _vector_to_f32(suh_raw, suh_dtype)
+        suh_len = int(suh.size)
+        suh_zeros = int(np.count_nonzero(suh == 0.0))
+        suh_near = int(np.count_nonzero(np.abs(suh) < rms_thresh))
+
+    zero_scales = 0
+    total_scales = 0
+    if scale_raw is not None and scale_dtype is not None:
+        sc = _vector_to_f32(scale_raw, scale_dtype)
+        total_scales = int(sc.size)
+        zero_scales = int(np.count_nonzero(sc == 0.0))
+
+    n_channels = svh_len if svh_len > 0 else max(1, n_blocks)
+    dead_channels = svh_zeros if svh_len > 0 else dead_blocks
+    eff_dead_channels = dead_channels
+
+    rec_norm_mean = float(np.mean(block_norms)) if block_norms is not None and block_norms.size else 0.0
+    rec_norm_p05 = float(np.percentile(block_norms, 5)) if block_norms is not None and block_norms.size else 0.0
+
+    rec: dict[str, Any] = {
+        "dtype": f"TRELLIS_{trellis_dtype}",
+        "raw_shape": list(shape_t),
+        "eff_shape": list(shape_t),
+        "out_axis": 0,
+        "total_bytes": len(trellis_raw) + (len(svh_raw) if svh_raw else 0) + (len(suh_raw) if suh_raw else 0),
+        "total_elems": n_words,
+        "pos_zero_elems": zero_words,
+        "neg_zero_elems": 0,
+        "zero_elems": zero_words,
+        "neurons": n_channels,
+        "dead_neurons": dead_channels,
+        "effective_dead_neurons": eff_dead_channels,
+        "blocks32": n_blocks,
+        "dead_blocks32": dead_blocks,
+        "dead_bytes": int(round(len(trellis_raw) * (dead_channels / max(1, n_channels)))),
+        "trellis_stats": {
+            "dead_blocks": dead_blocks,
+            "total_blocks": n_blocks,
+            "dead_block_pct": round(100.0 * dead_blocks / n_blocks, 6) if n_blocks else 0.0,
+            "svh_zero_channels": svh_zeros,
+            "svh_total_channels": svh_len,
+            "svh_near_zero_channels": svh_near,
+            "suh_zero_channels": suh_zeros,
+            "suh_total_channels": suh_len,
+            "suh_near_zero_channels": suh_near,
+            "zero_scales": zero_scales,
+            "total_scales": total_scales,
+            "block_norm_mean": round(rec_norm_mean, 6),
+            "block_norm_p05": round(rec_norm_p05, 6),
+        },
+    }
+    return rec

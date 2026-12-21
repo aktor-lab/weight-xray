@@ -5,6 +5,8 @@ Uses only Python stdlib urllib.request + concurrent.futures.
 - Never saves model shards to disk.
 - Enforces an explicit byte cap (--max-gb) via thread-safe ByteTracker.
 - Automatically reads HF_TOKEN env var or ~/.cache/huggingface/token without ever logging it.
+- Exponential backoff with jitter on HTTP 429 (honoring Retry-After) and 5xx errors.
+- Clean GatedRepoError / RepoNotFoundError handling with actionable hints.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import random
 import struct
 import threading
 import time
@@ -21,6 +24,31 @@ import urllib.error
 import urllib.request
 
 from . import __version__
+
+
+class GatedRepoError(RuntimeError):
+    """Raised when a Hugging Face repo is gated or requires authentication (401/403)."""
+
+    def __init__(self, repo_id: str, status_code: int, message: str = "") -> None:
+        self.repo_id = repo_id
+        self.status_code = status_code
+        self.hint = (
+            f"Repository '{repo_id}' returned HTTP {status_code} (gated or private). "
+            "Request access on Hugging Face and set HF_TOKEN, or record status as 'gated'."
+        )
+        super().__init__(message or self.hint)
+
+
+class RepoNotFoundError(FileNotFoundError):
+    """Raised when a Hugging Face repo or file does not exist (404)."""
+
+    def __init__(self, repo_id: str, message: str = "") -> None:
+        self.repo_id = repo_id
+        self.hint = (
+            f"Repository or file for '{repo_id}' was not found (HTTP 404). "
+            "Check the exact org/repo spelling on Hugging Face."
+        )
+        super().__init__(message or self.hint)
 
 
 def _read_hf_token() -> str:
@@ -35,6 +63,11 @@ def _read_hf_token() -> str:
     except OSError:
         pass
     return ""
+
+
+def has_hf_token() -> bool:
+    """Return True if an HF token is configured (never exposes the token value)."""
+    return bool(_read_hf_token())
 
 
 def _base_headers() -> dict[str, str]:
@@ -81,20 +114,32 @@ class HFRangeClient:
         cap_bytes: int = int(2.0 * 1024 ** 3),
         workers: int = 8,
         timeout: int = 60,
-        retries: int = 4,
+        retries: int = 5,
     ) -> None:
         self.repo_id = repo_id.strip()
         self.revision = revision
         self.tracker = ByteTracker(cap_bytes)
         self.workers = max(1, int(workers))
         self.timeout = timeout
-        self.retries = retries
+        self.retries = max(1, int(retries))
         self._headers = _base_headers()
         self._hdr_cache: dict[str, tuple[int, dict[str, Any]]] = {}
         self._hdr_lock = threading.Lock()
+        self._file_list_cache: list[str] | None = None
 
     def url(self, filename: str) -> str:
         return f"https://huggingface.co/{self.repo_id}/resolve/{self.revision}/{filename}"
+
+    def _retry_delay(self, attempt: int, retry_after: str | None = None) -> float:
+        if retry_after:
+            try:
+                val = float(retry_after.strip())
+                if 0 < val <= 60.0:
+                    return val + random.uniform(0.05, 0.35)
+            except ValueError:
+                pass
+        base = min(30.0, 1.0 * (2 ** attempt))
+        return base + random.uniform(0.1, 0.6)
 
     def http_get(self, url: str, start: int | None = None, end: int | None = None) -> bytes:
         headers = dict(self._headers)
@@ -115,15 +160,84 @@ class HFRangeClient:
                 self.tracker.add(len(data))
                 return data
             except urllib.error.HTTPError as exc:
-                if exc.code in (401, 403, 404):
+                if exc.code in (401, 403):
+                    raise GatedRepoError(self.repo_id, exc.code) from exc
+                if exc.code == 404:
                     raise
-                last_exc = exc
+                if exc.code == 429 or 500 <= exc.code < 600:
+                    last_exc = exc
+                    if attempt < self.retries - 1:
+                        ra = exc.headers.get("Retry-After") if exc.headers else None
+                        time.sleep(self._retry_delay(attempt, ra))
+                        continue
+                    raise
+                raise
             except Exception as exc:
                 last_exc = exc
-            if attempt < self.retries - 1:
-                time.sleep(1.2 * (attempt + 1))
+                if attempt < self.retries - 1:
+                    time.sleep(self._retry_delay(attempt))
+                    continue
         assert last_exc is not None
         raise last_exc
+
+    def http_get_range_prefix(self, filename: str, start: int, length: int) -> bytes:
+        """Fetch up to `length` bytes starting at `start` (tolerates EOF shorter than length)."""
+        if length <= 0:
+            return b""
+        end = start + length - 1
+        headers = dict(self._headers)
+        headers["Range"] = f"bytes={start}-{end}"
+        u = self.url(filename)
+        last_exc: Exception | None = None
+        for attempt in range(self.retries):
+            try:
+                req = urllib.request.Request(u, headers=headers)
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    data = resp.read()
+                self.tracker.add(len(data))
+                return data
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403):
+                    raise GatedRepoError(self.repo_id, exc.code) from exc
+                if exc.code == 404:
+                    raise
+                if exc.code == 416:
+                    return b""
+                if exc.code == 429 or 500 <= exc.code < 600:
+                    last_exc = exc
+                    if attempt < self.retries - 1:
+                        ra = exc.headers.get("Retry-After") if exc.headers else None
+                        time.sleep(self._retry_delay(attempt, ra))
+                        continue
+                    raise
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self.retries - 1:
+                    time.sleep(self._retry_delay(attempt))
+                    continue
+        assert last_exc is not None
+        raise last_exc
+
+    def list_repo_files(self, recursive: bool = False) -> list[str]:
+        """List repository files via Hugging Face API without downloading weights."""
+        if self._file_list_cache is not None and not recursive:
+            return list(self._file_list_cache)
+        q = "?recursive=true" if recursive else ""
+        api_url = f"https://huggingface.co/api/models/{self.repo_id}/tree/{self.revision}{q}"
+        try:
+            raw = self.http_get(api_url)
+            items = json.loads(raw.decode("utf-8"))
+            files = [str(it["path"]) for it in items if isinstance(it, dict) and it.get("type") == "file" and "path" in it]
+            if not recursive:
+                self._file_list_cache = list(files)
+            return files
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise GatedRepoError(self.repo_id, exc.code) from exc
+            if exc.code == 404:
+                raise RepoNotFoundError(self.repo_id) from exc
+            raise
 
     def fetch_json_optional(self, filename: str) -> dict[str, Any] | None:
         try:
@@ -140,6 +254,7 @@ class HFRangeClient:
           1. model.safetensors.index.json
           2. consolidated.safetensors.index.json
           3. single model.safetensors header
+          4. fallback discovery of .safetensors files via HF API tree listing
         """
         cfg = self.fetch_json_optional("config.json")
         if cfg is None:
@@ -151,8 +266,29 @@ class HFRangeClient:
                 return idx["weight_map"], cfg
 
         # Single-shard fallback
-        _, meta = self.fetch_shard_header("model.safetensors")
-        wm = {k: "model.safetensors" for k in meta if k != "__metadata__"}
+        try:
+            _, meta = self.fetch_shard_header("model.safetensors")
+            wm = {k: "model.safetensors" for k in meta if k != "__metadata__"}
+            return wm, cfg
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+
+        # Multi-shard fallback without index.json (e.g. EXL3/FITQ/custom naming)
+        files = self.list_repo_files(recursive=False)
+        st_files = sorted(f for f in files if f.endswith(".safetensors"))
+        if not st_files:
+            raise FileNotFoundError(
+                f"No .safetensors files or index found in '{self.repo_id}'. "
+                f"Top-level files sample: {files[:10]}"
+            )
+        hdrs = self.ensure_headers(st_files)
+        wm: dict[str, str] = {}
+        for sh in st_files:
+            _, meta = hdrs[sh]
+            for k in meta:
+                if k != "__metadata__":
+                    wm[k] = sh
         return wm, cfg
 
     def fetch_shard_header(self, shard: str) -> tuple[int, dict[str, Any]]:

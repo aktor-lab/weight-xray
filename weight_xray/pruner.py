@@ -119,6 +119,45 @@ def _update_config(cfg: dict[str, Any], kind: str, new_width: int) -> dict[str, 
     return out
 
 
+FORMAT_ALIGNMENT_SPECS: dict[str, dict[str, Any]] = {
+    "safetensors": {"min_align": 1, "recommended_align": 128, "note": "Standard BF16/FP16/FP32 safetensors."},
+    "fp8": {"min_align": 16, "recommended_align": 128, "note": "FP8 tensor-core friendly alignment."},
+    "nvfp4": {"min_align": 16, "recommended_align": 16, "note": "NVFP4 uses 16-element micro-blocks; prune before quantizing."},
+    "mxfp4": {"min_align": 32, "recommended_align": 32, "note": "MXFP4 uses 32-element UE8M0 blocks; prune before quantizing."},
+    "gguf": {"min_align": 32, "recommended_align": 256, "note": "GGUF Q4_0/Q8_0 require 32; Q4_K/Q6_K/IQ4_XS require 256 superblocks."},
+    "gguf-q4_k": {"min_align": 256, "recommended_align": 256, "note": "GGUF Q4_K/Q6_K/IQ4_XS superblocks require 256-element alignment."},
+    "gguf-q8_0": {"min_align": 32, "recommended_align": 32, "note": "GGUF Q8_0/Q4_0/IQ4_NL/MXFP4 blocks require 32-element alignment."},
+    "exl3": {"min_align": 16, "recommended_align": 128, "note": "EXL3 uses 16x16 tiles and H128 Hadamard transforms; 128 alignment recommended."},
+    "fitq": {"min_align": 16, "recommended_align": 128, "note": "FITQ uses 16x16 tiles and H128 Hadamard transforms; 128 alignment recommended."},
+}
+
+
+def validate_format_alignment(target_format: str, align: int) -> dict[str, Any]:
+    """Validate pruning width alignment against target quantization format requirements."""
+    fmt = (target_format or "safetensors").strip().lower()
+    if fmt == "auto":
+        fmt = "safetensors"
+    if fmt not in FORMAT_ALIGNMENT_SPECS:
+        raise ValueError(
+            f"Unknown target format '{target_format}'. Expected one of: {', '.join(sorted(FORMAT_ALIGNMENT_SPECS))}"
+        )
+    spec = FORMAT_ALIGNMENT_SPECS[fmt]
+    req = int(spec["min_align"])
+    if align < req or (align % req) != 0:
+        raise ValueError(
+            f"Alignment {align} is invalid for target format '{fmt}' "
+            f"(must be a positive multiple of {req}; recommended {spec['recommended_align']}). "
+            f"{spec['note']}"
+        )
+    return {
+        "target_format": fmt,
+        "align": int(align),
+        "min_align": req,
+        "recommended_align": int(spec["recommended_align"]),
+        "note": spec["note"],
+    }
+
+
 def prune_model(
     local_dir: str | Path,
     out_dir: str | Path,
@@ -129,6 +168,7 @@ def prune_model(
     allow_reblock: bool = False,
     dry_run: bool = False,
     skip_paired_check: bool = False,
+    target_format: str = "safetensors",
     report_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """
@@ -140,6 +180,7 @@ def prune_model(
         raise ValueError(f"Unsupported prune mode: {mode} (expected exact or near-zero)")
     if align < 1:
         raise ValueError(f"Alignment must be >= 1, got {align}")
+    fmt_guard = validate_format_alignment(target_format, align)
 
     root, wm, cfg = load_local_safetensors_index(local_dir)
     plan = detect_model_plan(wm, cfg)
@@ -549,7 +590,7 @@ def prune_model(
     )
 
     receipt: dict[str, Any] = {
-        "schema_version": "weight-xray-prune-receipt/v0.1",
+        "schema_version": "weight-xray-prune-receipt/v0.2",
         "tool_version": __version__,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "source_dir": str(root),
@@ -559,6 +600,7 @@ def prune_model(
         "rms_thresh": rms_thresh,
         "layout": layout,
         "align": align,
+        "format_alignment": fmt_guard,
         "allow_reblock": allow_reblock,
         "kind": plan.kind,
         "orig_bytes": orig_bytes_total,

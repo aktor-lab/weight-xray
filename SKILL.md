@@ -1,46 +1,53 @@
 ---
 name: weight-xray
-description: Forensic dead-weight scanner, lossless/near-lossless pruner, and parity verifier for open-weight LLMs (CPU-only, zero full shard downloads). Use when inspecting MoE or dense checkpoints for dead/dying neurons, estimating VRAM savings, or pruning safetensors weights safely.
+description: Forensic dead-weight scanner, format-aware lossless pruner, and parity verifier for open-weight LLMs (CPU-only, zero full shard downloads). Use when auditing safetensors, GGUF, EXL3, or FITQ models or quants in 1-2 tool calls.
 ---
 
-# weight-xray
+# weight-xray v0.2
 
-Use `weight-xray` to audit, prune, and verify open-weight LLMs strictly on CPU with zero full shard downloads and zero mandatory `torch`/`safetensors`/`huggingface_hub` dependencies.
+Equal co-authors: Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), Aktor Lab.
 
-## Workflow
+## Quick Start (1-2 Tool Calls)
 
-1. **Fast remote prescreen (zero shards saved to disk):**
+1. Check environment once:
    ```bash
-   CUDA_VISIBLE_DEVICES="" weight-xray scan <org/repo> --mode quick --max-gb 0.3 --json out.json --html out.html --svg out.svg
+   CUDA_VISIBLE_DEVICES="" weight-xray doctor
    ```
-2. **Deep unbiased audit (stratified two-stage, layer-weighted):**
+2. Run a 1-command audit (works on Hugging Face repo IDs, local safetensors dirs, GGUF single/split files, EXL3, and FITQ):
    ```bash
-   CUDA_VISIBLE_DEVICES="" weight-xray scan <org/repo> --mode deep --max-gb 2.0 --json out.json
+   CUDA_VISIBLE_DEVICES="" uv run --with pillow weight-xray audit <org/repo_or_path> --out <out_dir> --mode quick --max-gb 0.5
    ```
-   Always report `unbiased.dead_neuron_pct` / `unbiased.near_zero_rms_pct`, never naive pooled ratios when Phase 2 escalates hot layers.
-3. **Dry-run compaction plan before touching disk:**
-   ```bash
-   weight-xray prune <local_model_dir> --out <out_dir> --layout uniform --dry-run
-   ```
-   Compare `uniform_saved_gib` vs `ragged_saved_gib`. If outlier experts eat uniform savings, switch to `--layout ragged`.
-4. **Prune safely (BF16/FP16/FP32 exact deletion is lossless):**
-   ```bash
-   weight-xray prune <local_model_dir> --out <out_dir> --mode exact --layout ragged --align 128
-   ```
-   - Never pass `--allow-reblock` on packed MXFP4/NVFP4 column-major weights without disclosing the ~4% UE8M0 scale re-blocking error.
-   - Keep paired `up_proj`/`w1` verification enabled for `--mode near-zero`.
-5. **Verify numerical parity:**
-   ```bash
-   weight-xray verify <local_model_dir> <out_dir> --samples 32 --json verify.json
-   ```
-   Pass gate for exact BF16/FP16/FP32 pruning: `min_cosine_sim >= 0.999999` and `max_rel_l2 <= 1e-5`.
-6. **Interactive local UI (zero Node/npm):**
-   ```bash
-   weight-xray ui --host 127.0.0.1 --port 8765
-   ```
+   Outputs in `<out_dir>`:
+   - `summary.json` (read this first: `status`, `format`, `exact_dead_pct`, `effective_dead_pct`, `near_zero_pct`, `worst_layers`, `pruning_estimate`)
+   - `REPORT.md` (plain-English summary)
+   - `report.html` (Polar Studio interactive view)
+   - `dot_matrix.svg` (+ `dot_matrix.png` when Pillow is available)
+
+Gated repos never crash batch runs: they write `status: "gated"` cleanly to `summary.json`.
+
+## Prune-Before-Quantize Alignment Guide
+
+Always prune source `BF16` / `F16` / `F32` weights BEFORE quantizing, and pass `--target-format`:
+
+| Target Format | Alignment Guard | Command Flag |
+|---|---|---|
+| `NVFP4` | 16-element blocks | `--target-format nvfp4 --align 16` |
+| `MXFP4` | 32-element UE8M0 blocks | `--target-format mxfp4 --align 32` |
+| `GGUF` (`Q8_0`/`Q4_0`/`IQ4_NL`) | 32-element blocks | `--target-format gguf-q8_0 --align 32` |
+| `GGUF` (`Q4_K`/`Q6_K`/`IQ4_XS`) | 256-element superblocks | `--target-format gguf-q4_k --align 256` |
+| `EXL3` / `FITQ` | 16x16 / H128 tiles | `--target-format exl3 --align 128` |
+
+Dry-run first, then prune and verify:
+```bash
+weight-xray prune <local_model_dir> --out <pruned_dir> --mode exact --layout ragged --target-format nvfp4 --align 16 --dry-run
+weight-xray prune <local_model_dir> --out <pruned_dir> --mode exact --layout ragged --target-format nvfp4 --align 16
+weight-xray verify <local_model_dir> <pruned_dir> --samples 32 --json verify.json
+```
 
 ## Hard Rules
 
+- Always run CPU-only (`CUDA_VISIBLE_DEVICES=""`).
+- Never guess tensor names; let `weight-xray audit` auto-detect Dense, MoE 2D, MoE 3D, GGUF (single/split), EXL3, and FITQ.
 - Always check both `+0.0` and `-0.0` magnitude bits (never `== 0x00`).
-- Do not confuse normal 4-bit quantization zero nibbles (~9-12%) with dead neuron columns (entire column zero).
-- Never claim a pruned checkpoint is lossless without running `weight-xray verify`.
+- Do not confuse 4-bit quantization zero nibbles with dead neuron columns.
+- Always verify pruned checkpoints with `weight-xray verify` (`min_cosine_sim >= 0.999999`, `max_rel_l2 <= 1e-5`).

@@ -24,12 +24,23 @@ from . import __version__
 from .arch import ModelPlan, detect_model_plan, find_scale_key
 from .formats import (
     analyze_tensor,
+    analyze_trellis_tensor,
     bytes_per_element,
     compute_layer_weighted_summary,
     compute_savings_breakdown,
     summarize_records,
 )
-from .hf_range import HFRangeClient
+from .gguf import (
+    DECODABLE_GGUF_TYPES,
+    GGML_BLOCK_INFO,
+    decode_gguf_blocks,
+    find_gguf_down_tensors,
+    group_split_ggufs,
+    merge_gguf_headers,
+    parse_gguf_local,
+    parse_gguf_remote,
+)
+from .hf_range import GatedRepoError, HFRangeClient, RepoNotFoundError
 from .safetensors_io import (
     inspect_gguf,
     load_local_safetensors_index,
@@ -141,72 +152,246 @@ def _build_honest_catches(
     return catches
 
 
-def _scan_gguf_target(path: Path, t0: float) -> dict[str, Any]:
-    info = inspect_gguf(path)
+def _scan_gguf_with_sampling(
+    merged: dict[str, Any],
+    fetch_range: Callable[[str, int, int], bytes],
+    target_str: str,
+    source: str,
+    mode: str,
+    t0: float,
+    net_bytes_fn: Callable[[], int] | None = None,
+    cap_bytes: int = int(2.0 * 1024 ** 3),
+    progress_cb: ProgressFn | None = None,
+) -> dict[str, Any]:
+    """Scan a local or remote GGUF (single or split) by Range-sampling down_proj blocks."""
+    down_tensors = find_gguf_down_tensors(merged["tensors"])
+    n_layers = len(down_tensors)
+    budget = _scan_mode_budget(mode, source == "hf_http_range", max(1, n_layers))
+    idxs = _pick_even(list(range(n_layers)), min(n_layers, budget["layers"]))
+    chosen = [down_tensors[i] for i in idxs]
+
+    # Sample up to 64 KiB (or 256 KiB in deep mode) per layer tensor to stay fast & light
+    sample_cap = 64 * 1024 if mode == "quick" else (256 * 1024 if mode == "deep" else 1024 * 1024)
+
+    per_layer: list[dict[str, Any]] = []
+    tot_elems = 0
+    tot_zero = 0
+    tot_pos_z = 0
+    tot_neg_z = 0
+    tot_blocks = 0
+    tot_zero_blocks = 0
+    tot_zero_scale_blocks = 0
+    tot_near_blocks = 0
+    tot_bytes_sampled = 0
+
+    for i_c, (L, t) in enumerate(chosen):
+        tname = t["type"]
+        est_b = int(t["est_bytes"])
+        blk_info = GGML_BLOCK_INFO.get(tname)
+        if not blk_info or tname not in DECODABLE_GGUF_TYPES or est_b <= 0:
+            continue
+        _, b_per_blk = blk_info
+        read_len = min(est_b, (sample_cap // b_per_blk) * b_per_blk)
+        if read_len < b_per_blk:
+            continue
+        if net_bytes_fn is not None and (net_bytes_fn() + read_len > cap_bytes):
+            break
+
+        shard = t.get("shard", merged["path"])
+        abs_off = int(t["abs_offset"])
+        raw = fetch_range(shard, abs_off, read_len)
+        st = decode_gguf_blocks(raw, tname)
+        if not st.get("supported"):
+            continue
+
+        tot_bytes_sampled += len(raw)
+        tot_elems += int(st["total_elems"])
+        tot_zero += int(st["zero_elems"])
+        tot_pos_z += int(st.get("pos_zero_elems", 0))
+        tot_neg_z += int(st.get("neg_zero_elems", 0))
+        n_b = int(st["total_blocks"])
+        zb = int(st["zero_blocks"])
+        zsb = int(st["zero_scale_blocks"])
+        nb = int(st["near_zero_blocks"])
+        tot_blocks += n_b
+        tot_zero_blocks += zb
+        tot_zero_scale_blocks += zsb
+        tot_near_blocks += nb
+
+        zero_elem_pct = (100.0 * st["zero_elems"] / st["total_elems"]) if st["total_elems"] else 0.0
+        dead_blk_pct = (100.0 * zb / n_b) if n_b else 0.0
+        eff_dead_pct = (100.0 * max(zb, zsb) / n_b) if n_b else 0.0
+        near_blk_pct = (100.0 * nb / n_b) if n_b else 0.0
+        n_exp = int(t["shape"][2]) if len(t["shape"]) >= 3 else 1
+
+        per_layer.append(
+            {
+                "layer": L,
+                "dtype": f"GGUF_{tname}",
+                "raw_shape": t["shape"],
+                "eff_shape": t["shape"],
+                "sampled_experts": 1,
+                "total_experts": n_exp,
+                "escalated": False,
+                "zero_elem_pct": round(zero_elem_pct, 6),
+                "pos_zero": int(st.get("pos_zero_elems", 0)),
+                "neg_zero": int(st.get("neg_zero_elems", 0)),
+                "dead_neurons": zb,
+                "neurons": n_b,
+                "dead_neuron_pct": round(dead_blk_pct, 6),
+                "effective_dead_neurons": max(zb, zsb),
+                "effective_dead_neuron_pct": round(eff_dead_pct, 6),
+                "dead_blocks32": zb,
+                "est_layer_gib": round(est_b / (1024 ** 3), 4),
+                "est_dead_gib": round((est_b / (1024 ** 3)) * (eff_dead_pct / 100.0), 4),
+                "min_alive": max(0, n_b - max(zb, zsb)),
+                "max_alive": max(0, n_b - max(zb, zsb)),
+                "mean_alive": float(max(0, n_b - max(zb, zsb))),
+                "expert_dead_pct_range": [round(eff_dead_pct, 2), round(eff_dead_pct, 2)],
+                "near_zero": {
+                    "rms_thresh": 1e-4,
+                    "rms_lt_thresh_pct": round(near_blk_pct, 6),
+                    "rms_lt_1e4_pct": round(near_blk_pct, 6),
+                    "block_rms": round(float(st.get("rms", 0.0) or 0.0), 6),
+                },
+                "scale_stats": {
+                    "scale_dtype": tname,
+                    "zero_scale_blocks": zsb,
+                    "total_scale_blocks": n_b,
+                    "zero_scale_pct": round((100.0 * zsb / n_b) if n_b else 0.0, 6),
+                },
+            }
+        )
+        _emit(
+            progress_cb,
+            stage="phase1",
+            message=f"GGUF L{L:02d} ({tname}): {eff_dead_pct:.2f}% dead blocks",
+            pct=15 + int(75 * (i_c + 1) / max(1, len(chosen))),
+        )
+
+    dead_blk_pct_all = (100.0 * tot_zero_blocks / tot_blocks) if tot_blocks else 0.0
+    eff_dead_pct_all = (100.0 * max(tot_zero_blocks, tot_zero_scale_blocks) / tot_blocks) if tot_blocks else 0.0
+    near_pct_all = (100.0 * tot_near_blocks / tot_blocks) if tot_blocks else 0.0
+    zero_elem_pct_all = (100.0 * tot_zero / tot_elems) if tot_elems else 0.0
+    net_bytes = net_bytes_fn() if net_bytes_fn is not None else 0
+
+    catches = [merged["note"]]
+    if tot_zero_scale_blocks > 0:
+        catches.append(
+            f"Zero GGUF block scales detected: {tot_zero_scale_blocks:,} / {tot_blocks:,} "
+            f"({100.0 * tot_zero_scale_blocks / max(1, tot_blocks):.3f}%) sampled blocks have zero scale."
+        )
+    if dead_blk_pct_all == 0.0 and zero_elem_pct_all > 5.0:
+        catches.append(
+            f"Normal quantization rounding: {zero_elem_pct_all:.2f}% decoded elements are exact zero, "
+            "yet 0.0000% of full superblocks are dead."
+        )
+
     return {
-        "schema_version": "weight-xray/v0.1",
+        "schema_version": "weight-xray/v0.2",
         "tool_version": __version__,
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "target": str(path),
-        "source": "local_gguf",
-        "mode": "metadata",
-        "coverage": "metadata_only",
-        "arch_family": info["architecture"],
+        "target": target_str,
+        "source": source,
+        "format": "gguf",
+        "mode": mode,
+        "coverage": "sampled" if per_layer else "metadata_only",
+        "arch_family": merged["architecture"],
         "kind": "gguf",
         "activation": "unknown",
         "hidden_size": None,
         "intermediate_size": None,
-        "network_bytes_downloaded": 0,
-        "network_mb_downloaded": 0.0,
+        "layers_total": n_layers,
+        "layers_scanned": len(per_layer),
+        "escalated_layers": [],
+        "rms_thresh": 1e-4,
+        "network_bytes_downloaded": net_bytes,
+        "network_mb_downloaded": round(net_bytes / 1e6, 2),
         "elapsed_sec": round(time.time() - t0, 3),
         "gguf": {
-            "gguf_version": info["gguf_version"],
-            "model_name": info["model_name"],
-            "tensor_count": info["tensor_count"],
-            "kv_count": info["kv_count"],
-            "type_counts": info["type_counts"],
-            "quantized_types": info["quantized_types"],
-            "file_size_bytes": info["file_size_bytes"],
-            "total_est_tensor_bytes": info["total_est_tensor_bytes"],
-            "tensors_sample": info["tensors_sample"],
-            "note": info["note"],
+            "gguf_version": merged["gguf_version"],
+            "model_name": merged["model_name"],
+            "is_split": merged.get("is_split", False),
+            "shards": merged.get("shards", [merged["path"]]),
+            "tensor_count": merged["tensor_count"],
+            "kv_count": merged["kv_count"],
+            "type_counts": merged["type_counts"],
+            "quantized_types": merged["quantized_types"],
+            "file_size_bytes": merged.get("file_size_bytes", 0),
+            "total_est_tensor_bytes": merged["total_est_tensor_bytes"],
+            "tensors_sample": merged["tensors_sample"],
+            "note": merged["note"],
         },
         "summary": {
-            "sampled_tensors": 0,
-            "total_bytes": info["total_est_tensor_bytes"],
-            "dead_bytes": 0,
-            "total_elems": 0,
-            "pos_zero_elems": 0,
-            "neg_zero_elems": 0,
-            "zero_elems": 0,
-            "zero_elem_pct": 0.0,
-            "neg_zero_share_pct": 0.0,
-            "neurons": 0,
-            "dead_neurons": 0,
-            "dead_neuron_pct": 0.0,
-            "effective_dead_neurons": 0,
-            "effective_dead_neuron_pct": 0.0,
-            "blocks32": 0,
-            "dead_blocks32": 0,
-            "dead_block32_pct": 0.0,
+            "sampled_tensors": len(per_layer),
+            "total_bytes": tot_bytes_sampled,
+            "dead_bytes": int(round(tot_bytes_sampled * (eff_dead_pct_all / 100.0))),
+            "total_elems": tot_elems,
+            "pos_zero_elems": tot_pos_z,
+            "neg_zero_elems": tot_neg_z,
+            "zero_elems": tot_zero,
+            "zero_elem_pct": round(zero_elem_pct_all, 6),
+            "neg_zero_share_pct": (100.0 * tot_neg_z / tot_zero) if tot_zero else 0.0,
+            "neurons": tot_blocks,
+            "dead_neurons": tot_zero_blocks,
+            "dead_neuron_pct": round(dead_blk_pct_all, 6),
+            "effective_dead_neurons": max(tot_zero_blocks, tot_zero_scale_blocks),
+            "effective_dead_neuron_pct": round(eff_dead_pct_all, 6),
+            "blocks32": tot_blocks,
+            "dead_blocks32": tot_zero_blocks,
+            "dead_block32_pct": round(dead_blk_pct_all, 6),
+            "scale_stats": {
+                "zero_scale_blocks": tot_zero_scale_blocks,
+                "total_scale_blocks": tot_blocks,
+                "zero_scale_pct": round((100.0 * tot_zero_scale_blocks / tot_blocks) if tot_blocks else 0.0, 6),
+                "sample_scale_dtype": (merged["quantized_types"][0] if merged["quantized_types"] else "GGUF"),
+            },
         },
         "unbiased": {
-            "dead_neuron_pct": 0.0,
-            "effective_dead_neuron_pct": 0.0,
-            "near_zero_rms_pct": None,
-            "zero_elem_pct": 0.0,
-            "total_est_neurons": 0,
-            "est_dead_neurons": 0.0,
-            "est_effective_dead_neurons": 0.0,
-            "est_near_zero_neurons": None,
-            "naive_pooled_dead_pct": 0.0,
+            "dead_neuron_pct": round(dead_blk_pct_all, 6),
+            "effective_dead_neuron_pct": round(eff_dead_pct_all, 6),
+            "near_zero_rms_pct": round(near_pct_all, 6),
+            "zero_elem_pct": round(zero_elem_pct_all, 6),
+            "total_est_neurons": tot_blocks,
+            "est_dead_neurons": float(tot_zero_blocks),
+            "est_effective_dead_neurons": float(max(tot_zero_blocks, tot_zero_scale_blocks)),
+            "est_near_zero_neurons": float(tot_near_blocks),
+            "naive_pooled_dead_pct": round(dead_blk_pct_all, 6),
             "sampling_bias_pp": 0.0,
         },
         "savings": compute_savings_breakdown([]),
-        "per_layer": [],
+        "per_layer": per_layer,
         "paired_up_proj_checks": [],
-        "honest_catches": [info["note"]],
+        "honest_catches": catches,
     }
+
+
+def _scan_gguf_target(path: Path, t0: float, mode: str = "quick", progress_cb: ProgressFn | None = None) -> dict[str, Any]:
+    # Discover split GGUF siblings if applicable
+    ggufs = sorted(str(p) for p in path.parent.glob("*.gguf"))
+    groups = group_split_ggufs(ggufs)
+    chosen_group = [str(path)]
+    for g in groups:
+        if str(path) in g:
+            chosen_group = g
+            break
+    headers = [parse_gguf_local(gp) for gp in chosen_group]
+    merged = merge_gguf_headers(headers)
+
+    def _fetch_local(shard: str, abs_off: int, length: int) -> bytes:
+        with open(shard, "rb") as f:
+            f.seek(abs_off)
+            return f.read(length)
+
+    return _scan_gguf_with_sampling(
+        merged,
+        _fetch_local,
+        target_str=str(path),
+        source="local_gguf",
+        mode=mode,
+        t0=t0,
+        progress_cb=progress_cb,
+    )
 
 
 def _scan_mode_budget(mode: str, is_remote: bool, n_layers: int) -> dict[str, int]:
@@ -254,10 +439,18 @@ def scan_target(
     if not is_remote:
         p = Path(target_str)
         if p.is_file() and p.suffix.lower() == ".gguf":
-            _emit(progress_cb, stage="gguf", message=f"Inspecting GGUF metadata: {p.name}", pct=50)
-            rep = _scan_gguf_target(p, t0)
-            _emit(progress_cb, stage="done", message="GGUF inspection complete", pct=100)
+            _emit(progress_cb, stage="gguf", message=f"Scanning GGUF blocks: {p.name}", pct=20)
+            rep = _scan_gguf_target(p, t0, mode=mode, progress_cb=progress_cb)
+            _emit(progress_cb, stage="done", message="GGUF scan complete", pct=100)
             return rep
+        if p.is_dir():
+            ggufs = sorted(p.glob("*.gguf"))
+            sts = list(p.glob("*.safetensors"))
+            if ggufs and not sts:
+                _emit(progress_cb, stage="gguf", message=f"Scanning local GGUF dir: {p.name}", pct=20)
+                rep = _scan_gguf_target(ggufs[0], t0, mode=mode, progress_cb=progress_cb)
+                _emit(progress_cb, stage="done", message="GGUF scan complete", pct=100)
+                return rep
 
     cap_bytes = int(float(max_gb) * (1024 ** 3))
     client: HFRangeClient | None = None
@@ -268,7 +461,46 @@ def scan_target(
 
     if is_remote:
         client = HFRangeClient(target_str, cap_bytes=cap_bytes, workers=workers)
-        wm, cfg = client.fetch_index()
+        try:
+            wm, cfg = client.fetch_index()
+        except FileNotFoundError:
+            # Auto-detect remote GGUF repos (single or split)
+            files = client.list_repo_files(recursive=True)
+            gguf_files = sorted(f for f in files if f.lower().endswith(".gguf"))
+            if not gguf_files:
+                raise
+            groups = group_split_ggufs(gguf_files)
+            # Prefer a single/first group (e.g. Q4_K_M or Q8_0 or smallest split group)
+            def _group_rank(g: list[str]) -> tuple[int, int, str]:
+                joined = " ".join(g).lower()
+                if "q4_k_m" in joined:
+                    return (0, len(g), joined)
+                if "q8_0" in joined:
+                    return (1, len(g), joined)
+                if "q4_k" in joined or "iq4" in joined:
+                    return (2, len(g), joined)
+                if "bf16" in joined or "f16" in joined:
+                    return (3, len(g), joined)
+                return (4, len(g), joined)
+
+            groups.sort(key=_group_rank)
+            chosen_group = groups[0]
+            _emit(progress_cb, stage="gguf", message=f"Parsing remote GGUF header(s): {len(chosen_group)} shard(s)", pct=10)
+            headers = [parse_gguf_remote(client, fn) for fn in chosen_group]
+            merged = merge_gguf_headers(headers)
+            rep = _scan_gguf_with_sampling(
+                merged,
+                lambda sh, off, ln: client.http_get_range_prefix(sh, off, ln),
+                target_str=target_str,
+                source="hf_http_range",
+                mode=mode,
+                t0=t0,
+                net_bytes_fn=client.tracker.get,
+                cap_bytes=cap_bytes,
+                progress_cb=progress_cb,
+            )
+            _emit(progress_cb, stage="done", message="Remote GGUF scan complete", pct=100, bytes_downloaded=client.tracker.get())
+            return rep
         source = "hf_http_range"
     else:
         local_root, wm, cfg = load_local_safetensors_index(target_str)
@@ -559,6 +791,59 @@ def scan_target(
                 pct=15 + int(70 * (idx_l + 1) / max(1, len(target_layers))),
             )
 
+    elif plan.kind == "trellis":
+        needed_shards: list[str] = []
+        t_items: list[tuple[int, int, str]] = []
+        for L in target_layers:
+            exps = sorted(plan.trellis_down[L])
+            total_experts_by_layer[L] = len(exps)
+            chosen_e = _pick_even(exps, budget["p1_experts"])
+            for E in chosen_e:
+                prefix = plan.trellis_down[L][E]
+                t_items.append((L, E, prefix))
+                for suf in (".trellis", ".svh", ".suh", ".trellis_scale", ".scale"):
+                    k_cand = prefix + suf
+                    if k_cand in wm:
+                        needed_shards.append(wm[k_cand])
+        hdrs = ensure_shard_headers(needed_shards)
+        for idx_i, (L, E, prefix) in enumerate(t_items):
+            tkey = prefix + ".trellis"
+            sh = wm[tkey]
+            info = hdrs[sh][1][tkey]
+            sz = info["data_offsets"][1] - info["data_offsets"][0]
+            if is_remote and client is not None and client.tracker.get() > 0 and not client.tracker.can_fit(sz):
+                continue
+            t_raw, t_dt, t_shape = fetch_raw_and_info(tkey, hdrs)
+            svh_raw = svh_dt = None
+            suh_raw = suh_dt = None
+            sc_raw = sc_dt = None
+            if (prefix + ".svh") in wm:
+                svh_raw, svh_dt, _ = fetch_raw_and_info(prefix + ".svh", hdrs)
+            if (prefix + ".suh") in wm:
+                suh_raw, suh_dt, _ = fetch_raw_and_info(prefix + ".suh", hdrs)
+            for sc_suf in (".trellis_scale", ".scale"):
+                if (prefix + sc_suf) in wm:
+                    sc_raw, sc_dt, _ = fetch_raw_and_info(prefix + sc_suf, hdrs)
+                    break
+            recs_by_layer[L][E] = analyze_trellis_tensor(
+                t_raw,
+                t_dt,
+                t_shape,
+                svh_raw=svh_raw,
+                svh_dtype=svh_dt,
+                suh_raw=suh_raw,
+                suh_dtype=suh_dt,
+                scale_raw=sc_raw,
+                scale_dtype=sc_dt,
+                rms_thresh=rms_thresh,
+            )
+            _emit(
+                progress_cb,
+                stage="phase1",
+                message=f"Trellis ({plan.quant_format}) {idx_i + 1}/{len(t_items)}",
+                pct=20 + int(65 * (idx_i + 1) / max(1, len(t_items))),
+            )
+
     elif plan.kind == "dense":
         needed_shards = [wm[plan.dense_down[L]] for L in target_layers]
         hdrs = ensure_shard_headers(needed_shards)
@@ -599,7 +884,7 @@ def scan_target(
         est_layer_gib = est_layer_bytes / (1024 ** 3)
         est_dead_gib = est_layer_gib * (ls["dead_neuron_pct"] / 100.0)
         alive_widths = [r["neurons"] - r["effective_dead_neurons"] for r in lrecs]
-        bpe = bytes_per_element(lrecs[0]["dtype"])
+        bpe = 0.5 if lrecs[0]["dtype"].startswith("TRELLIS_") else bytes_per_element(lrecs[0]["dtype"])
         out_axis = lrecs[0]["out_axis"]
         bpn = lrecs[0]["eff_shape"][out_axis] * bpe
         layer_alive_widths.append(
@@ -634,7 +919,10 @@ def scan_target(
             "max_alive": int(max(alive_widths)),
             "mean_alive": round(float(np.mean(alive_widths)), 1),
             "expert_dead_pct_range": [round(min(dead_pcts), 2), round(max(dead_pcts), 2)],
+            "expert_dead_pcts": [round(x, 3) for x in dead_pcts],
         }
+        if "trellis_stats" in lrecs[0]:
+            entry["trellis_stats"] = lrecs[0]["trellis_stats"]
         if "near_zero" in ls:
             entry["near_zero"] = ls["near_zero"]
         if "scale_stats" in ls:
@@ -659,11 +947,12 @@ def scan_target(
     _emit(progress_cb, stage="done", message="Scan complete", pct=100, bytes_downloaded=net_bytes)
 
     return {
-        "schema_version": "weight-xray/v0.1",
+        "schema_version": "weight-xray/v0.2",
         "tool_version": __version__,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "target": target_str,
         "source": source,
+        "format": plan.quant_format,
         "mode": mode,
         "coverage": coverage,
         "arch_family": plan.arch_family,

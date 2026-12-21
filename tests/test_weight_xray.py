@@ -243,7 +243,161 @@ def test_gguf_metadata_reader(tmp_path: Path):
     assert info["type_counts"] == {"Q4_K": 1}
     rep = scan_target(gpath)
     assert rep["kind"] == "gguf"
-    assert "dequantization" in rep["gguf"]["note"]
+    assert rep["format"] == "gguf"
+    assert "Q4_K" in rep["gguf"]["note"]
+
+
+def test_gguf_block_decoding_and_split_grouping():
+    from weight_xray.gguf import decode_gguf_blocks, group_split_ggufs
+
+    # Q8_0: 2 blocks (34B each). Block 0 has d=0.0 (dead), Block 1 has d=1.0 with qs=2
+    blk0 = struct.pack("<e", 0.0) + bytes([0] * 32)
+    blk1 = struct.pack("<e", 1.0) + bytes([2] * 32)
+    st_q8 = decode_gguf_blocks(blk0 + blk1, "Q8_0")
+    assert st_q8["total_blocks"] == 2
+    assert st_q8["zero_scale_blocks"] == 1
+    assert st_q8["zero_blocks"] == 1
+
+    # Q4_K: 1 block (144B) all zeros
+    st_q4k = decode_gguf_blocks(bytes(144), "Q4_K")
+    assert st_q4k["total_blocks"] == 1
+    assert st_q4k["zero_scale_blocks"] == 1
+    assert st_q4k["zero_blocks"] == 1
+
+    # Q6_K: 1 block (210B) all zeros
+    st_q6k = decode_gguf_blocks(bytes(210), "Q6_K")
+    assert st_q6k["total_blocks"] == 1
+    assert st_q6k["zero_scale_blocks"] == 1
+    assert st_q6k["zero_blocks"] == 1
+
+    # IQ4_NL: 1 block (18B) zero scale
+    st_iq4nl = decode_gguf_blocks(bytes(18), "IQ4_NL")
+    assert st_iq4nl["total_blocks"] == 1
+    assert st_iq4nl["zero_scale_blocks"] == 1
+
+    # IQ4_XS: 1 block (136B) zero scale
+    st_iq4xs = decode_gguf_blocks(bytes(136), "IQ4_XS")
+    assert st_iq4xs["total_blocks"] == 1
+    assert st_iq4xs["zero_scale_blocks"] == 1
+
+    # MXFP4: 2 blocks (17B each): block 0 e=0 (dead), block 1 e=127 (scale=1.0) nibbles=0x11
+    m0 = bytes([0]) + bytes([0] * 16)
+    m1 = bytes([127]) + bytes([0x11] * 16)
+    st_mx = decode_gguf_blocks(m0 + m1, "MXFP4")
+    assert st_mx["total_blocks"] == 2
+    assert st_mx["zero_scale_blocks"] == 1
+    assert st_mx["zero_blocks"] == 1
+
+    # Split grouping
+    groups = group_split_ggufs([
+        "model-00002-of-00003.gguf",
+        "model-00001-of-00003.gguf",
+        "model-00003-of-00003.gguf",
+        "single.gguf",
+    ])
+    assert groups == [
+        ["single.gguf"],
+        ["model-00001-of-00003.gguf", "model-00002-of-00003.gguf", "model-00003-of-00003.gguf"],
+    ]
+
+
+def test_exl3_fitq_trellis_inspection(tmp_path: Path):
+    src = tmp_path / "exl3_model"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps({"model_type": "mistral", "quantization_config": {"quant_method": "exl3"}}), encoding="utf-8")
+    # 4 blocks x 16 words; blocks 0 and 2 all zero
+    trellis = np.ones((4, 16), dtype=np.uint16) * 123
+    trellis[0, :] = 0
+    trellis[2, :] = 0
+    svh = np.array([0.0, 1.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float16)
+    suh = np.array([1.0, 0.0, 1.0, 1.0], dtype=np.float16)
+    write_safetensors_file(
+        src / "model.safetensors",
+        {
+            "model.layers.0.mlp.down_proj.trellis": (trellis, "U16"),
+            "model.layers.0.mlp.down_proj.svh": (svh, "F16"),
+            "model.layers.0.mlp.down_proj.suh": (suh, "F16"),
+        },
+    )
+    rep = scan_target(src, mode="exhaustive")
+    assert rep["kind"] == "trellis"
+    assert rep["format"] == "exl3"
+    assert rep["summary"]["dead_neurons"] == 2
+    ts = rep["per_layer"][0]["trellis_stats"]
+    assert ts["dead_blocks"] == 2
+    assert ts["total_blocks"] == 4
+    assert ts["svh_zero_channels"] == 2
+    assert ts["suh_zero_channels"] == 1
+
+
+def test_format_alignment_guards_and_kl_zero_verify(tmp_path: Path):
+    from weight_xray.pruner import validate_format_alignment
+
+    assert validate_format_alignment("nvfp4", 16)["min_align"] == 16
+    assert validate_format_alignment("gguf-q4_k", 256)["min_align"] == 256
+    assert validate_format_alignment("gguf-q8_0", 32)["min_align"] == 32
+    assert validate_format_alignment("exl3", 128)["min_align"] == 16
+    assert validate_format_alignment("fitq", 128)["min_align"] == 16
+
+    with pytest.raises(ValueError, match="multiple of 16"):
+        validate_format_alignment("nvfp4", 8)
+    with pytest.raises(ValueError, match="multiple of 256"):
+        validate_format_alignment("gguf-q4_k", 128)
+    with pytest.raises(ValueError, match="multiple of 32"):
+        validate_format_alignment("gguf-q8_0", 16)
+
+    # Exact F32 lossless prune -> max_abs_err <= 1e-6 and KL == 0.0
+    src = tmp_path / "f32_moe"
+    _make_synthetic_moe(src, dtype="F32")
+    out = tmp_path / "f32_pruned"
+    rec = prune_model(src, out, mode="exact", layout="uniform", align=16, target_format="nvfp4")
+    assert rec["format_alignment"]["target_format"] == "nvfp4"
+    v = verify_pruned_model(src, out, samples=16, seed=0)
+    assert v["passed"] is True
+    assert v["max_abs_err"] <= 1e-6
+    assert v["max_abs_kl_proxy"] == 0.0
+
+
+def test_dot_matrix_cli_doctor_and_audit_e2e(tmp_path: Path, capsys):
+    from weight_xray.cli import main as cli_main
+    from weight_xray.dot_matrix import render_dot_matrix_svg, render_timeline_dot_matrix_svg
+
+    # Doctor
+    assert cli_main(["doctor"]) == 0
+    doc_out = capsys.readouterr().out
+    assert "weight-xray doctor" in doc_out
+    assert "HF_TOKEN configured" in doc_out
+
+    # Audit E2E on local synthetic MoE
+    src = tmp_path / "audit_src"
+    _make_synthetic_moe(src, dtype="BF16")
+    out = tmp_path / "audit_out"
+    assert cli_main(["audit", str(src), "--out", str(out), "--mode", "quick"]) == 0
+
+    for fn in ("summary.json", "REPORT.md", "report.html", "dot_matrix.svg"):
+        p = out / fn
+        assert p.exists(), f"Missing {fn}"
+        txt = p.read_text(encoding="utf-8")
+        assert "\u2014" not in txt and "\u2013" not in txt
+
+    summ = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summ["status"] == "ok"
+    assert "exact_dead_pct" in summ
+    assert "worst_layers" in summ
+    assert "pruning_estimate" in summ
+
+    # Timeline SVG helper
+    tl_svg = render_timeline_dot_matrix_svg([
+        {"short_name": "Mistral-7B", "format": "bf16", "status": "ok", "effective_dead_pct": 0.0, "near_zero_pct": 0.1},
+        {"short_name": "Gated-Model", "format": "gated", "status": "gated"},
+    ])
+    assert "<svg" in tl_svg and "GATED" in tl_svg
+    assert "\u2014" not in tl_svg and "\u2013" not in tl_svg
+
+    # Also test single dot-matrix helper directly
+    rep = json.loads((out / "scan.json").read_text(encoding="utf-8"))
+    dm = render_dot_matrix_svg(rep)
+    assert "#FF4D00" in dm and "#F4F4F6" in dm
 
 
 def test_html_svg_and_web_ui_smoke(tmp_path: Path):
