@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weight-xray"
+version = "0.1.0"
+description = "Forensic dead-weight scanner, lossless/near-lossless pruner, and parity verifier for open-weight LLMs."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+    { name = "Lasse (@lasse_ai)" },
+    { name = "Niklas Lenz (@niklaslenz_ai)" },
+]
+keywords = ["llm", "moe", "pruning", "dead-neurons", "safetensors", "forensics", "aktor-lab"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+fast = [
+    "safetensors>=0.4",
+    "torch>=2.1",
+]
+dev = [
+    "pytest>=7.4",
+]
+
+[project.scripts]
+weight-xray = "weight_xray.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["weight_xray*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

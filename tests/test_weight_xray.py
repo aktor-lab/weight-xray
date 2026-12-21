@@ -1,0 +1,279 @@
+"""Comprehensive CPU-only pytest suite for weight-xray v0.1 MVP."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import struct
+import threading
+import urllib.request
+
+import numpy as np
+import pytest
+
+from weight_xray.formats import (
+    analyze_tensor,
+    compute_layer_weighted_summary,
+    compute_savings_breakdown,
+    f32_to_bf16_u16,
+)
+from weight_xray.pruner import prune_model
+from weight_xray.render import render_html, render_svg
+from weight_xray.safetensors_io import inspect_gguf, write_safetensors_file
+from weight_xray.scanner import scan_target
+from weight_xray.verifier import verify_pruned_model
+from weight_xray.web_ui import create_server
+
+
+def test_bit_exact_signed_zeros_all_formats():
+    # BF16: mix +0.0 (0x0000) and -0.0 (0x8000) in column 0; column 1 non-zero
+    bf = np.array([[0x0000, 0x3F80], [0x8000, 0x3F80], [0x0000, 0x4000], [0x8000, 0x4000]], dtype=np.uint16)
+    rec = analyze_tensor(bf.tobytes(), "BF16", bf.shape, out_axis=0)
+    assert rec["dead_neurons"] == 1
+    assert rec["pos_zero_elems"] == 2
+    assert rec["neg_zero_elems"] == 2
+
+    # F16: same layout
+    f16 = np.array([[0x0000, 0x3C00], [0x8000, 0x3C00]], dtype=np.uint16)
+    rec16 = analyze_tensor(f16.tobytes(), "F16", f16.shape, out_axis=0)
+    assert rec16["dead_neurons"] == 1
+    assert rec16["pos_zero_elems"] == 1
+    assert rec16["neg_zero_elems"] == 1
+
+    # F32: +0.0 and -0.0
+    f32 = np.array([[0.0, 1.0], [-0.0, 2.0]], dtype=np.float32)
+    rec32 = analyze_tensor(f32.tobytes(), "F32", f32.shape, out_axis=0)
+    assert rec32["dead_neurons"] == 1
+    assert rec32["pos_zero_elems"] == 1
+    assert rec32["neg_zero_elems"] == 1
+
+    # FP8 E4M3 and E5M2: 0x00 (+0) and 0x80 (-0)
+    for dt in ("F8_E4M3", "F8_E5M2"):
+        fp8 = np.array([[0x00, 0x38], [0x80, 0x3C]], dtype=np.uint8)
+        r = analyze_tensor(fp8.tobytes(), dt, fp8.shape, out_axis=0)
+        assert r["dead_neurons"] == 1
+        assert r["pos_zero_elems"] == 1
+        assert r["neg_zero_elems"] == 1
+
+    # Packed MXFP4/NVFP4 (U8 & I8): nibble 0x0 (+0) and 0x8 (-0)
+    # Byte 0x80 -> lo=0x0 (+0), hi=0x8 (-0); Byte 0x21 -> lo=0x1, hi=0x2
+    packed = np.array([[0x80, 0x21], [0x08, 0x34]], dtype=np.uint8)
+    for dt in ("U8", "I8"):
+        r = analyze_tensor(packed.tobytes(), dt, packed.shape, out_axis=0)
+        assert r["eff_shape"] == [2, 4]
+        assert r["dead_neurons"] == 2
+        assert r["pos_zero_elems"] == 2
+        assert r["neg_zero_elems"] == 2
+
+
+def test_nvfp4_zero_scale_effective_dead():
+    # All non-zero nibbles (0x11 = 0.5, 0.5), 2 rows x 32 logical cols (16 bytes)
+    w = np.full((2, 16), 0x11, dtype=np.uint8)
+    # Two FP8 scale blocks along cols: block 0 is -0.0 (0x80), block 1 is non-zero (0x38)
+    s = np.array([[0x80, 0x38], [0x00, 0x38]], dtype=np.uint8)
+    r = analyze_tensor(
+        w.tobytes(),
+        "U8",
+        w.shape,
+        out_axis=0,
+        scale_raw=s.tobytes(),
+        scale_dtype="F8_E4M3",
+        scale_shape=s.shape,
+    )
+    assert r["dead_neurons"] == 0
+    assert r["effective_dead_neurons"] == 16
+    assert r["scale_stats"]["zero_scale_blocks"] == 2
+
+
+def test_near_zero_relu2_and_paired_overlap():
+    rng = np.random.default_rng(7)
+    # 16 hidden x 32 inter; columns 0..7 are near-zero (1e-16)
+    down = rng.standard_normal((16, 32)).astype(np.float32) * 0.1
+    down[:, :8] = 1e-16
+    down_bf = f32_to_bf16_u16(down)
+
+    up = rng.standard_normal((32, 16)).astype(np.float32) * 0.1
+    up[:6, :] = 1e-16  # 6 of 8 overlap
+    up_bf = f32_to_bf16_u16(up)
+
+    rd = analyze_tensor(down_bf.tobytes(), "BF16", down_bf.shape, out_axis=0, rms_thresh=1e-4)
+    ru = analyze_tensor(up_bf.tobytes(), "BF16", up_bf.shape, out_axis=1, rms_thresh=1e-4)
+
+    assert rd["dead_neurons"] == 0
+    assert rd["near_stats"]["rms_lt_thresh"] == 8
+    overlap = int(np.count_nonzero(rd["near_stats"]["near_thresh_mask"] & ru["near_stats"]["near_thresh_mask"]))
+    assert overlap == 6
+
+
+def test_layer_weighted_unbiased_aggregation():
+    # Layer 0 (hot, escalated 8x: 16 sampled of 16): 50% dead
+    # Layers 1..3 (cold: 2 sampled of 16): 0% dead
+    # True layer-weighted average across 4 equal layers = 12.5%
+    # Naive pooled = (800 / (1600 + 200 + 200 + 200)) = 36.36%
+    per_layer = [
+        {"layer": 0, "sampled_experts": 16, "total_experts": 16, "neurons": 1600, "dead_neurons": 800, "dead_neuron_pct": 50.0, "effective_dead_neuron_pct": 50.0, "zero_elem_pct": 50.0},
+        {"layer": 1, "sampled_experts": 2, "total_experts": 16, "neurons": 200, "dead_neurons": 0, "dead_neuron_pct": 0.0, "effective_dead_neuron_pct": 0.0, "zero_elem_pct": 0.0},
+        {"layer": 2, "sampled_experts": 2, "total_experts": 16, "neurons": 200, "dead_neurons": 0, "dead_neuron_pct": 0.0, "effective_dead_neuron_pct": 0.0, "zero_elem_pct": 0.0},
+        {"layer": 3, "sampled_experts": 2, "total_experts": 16, "neurons": 200, "dead_neurons": 0, "dead_neuron_pct": 0.0, "effective_dead_neuron_pct": 0.0, "zero_elem_pct": 0.0},
+    ]
+    res = compute_layer_weighted_summary(per_layer)
+    assert res["dead_neuron_pct"] == pytest.approx(12.5, abs=1e-4)
+    assert res["naive_pooled_dead_pct"] > 35.0
+    assert res["sampling_bias_pp"] > 20.0
+
+
+def test_savings_outlier_warning():
+    # 3 experts at 128 alive, 1 outlier at 1024 alive out of 1024
+    sav = compute_savings_breakdown(
+        [{"layer": 0, "total_width": 1024, "alive_widths": [128, 128, 128, 1024], "bytes_per_neuron": 1024.0}]
+    )
+    assert sav["ragged_128_bytes"] > 0
+    assert sav["uniform_128_bytes"] == 0
+    assert sav["outlier_warning"] is not None
+
+
+def _make_synthetic_moe(root: Path, dtype: str = "BF16") -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model_type": "nemotron_h",
+        "hidden_size": 16,
+        "moe_intermediate_size": 64,
+        "mlp_hidden_act": "relu2",
+    }
+    (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    rng = np.random.default_rng(123)
+    tensors = {}
+    # 1 layer, 3 experts: E0 has 16 alive, E1 has 12 alive, E2 has 48 alive (outlier!)
+    alive_counts = [16, 12, 48]
+    for e, n_alive in enumerate(alive_counts):
+        d = rng.standard_normal((16, 64)).astype(np.float32) * 0.25
+        u = rng.standard_normal((64, 16)).astype(np.float32) * 0.25
+        # Mix +0.0 and -0.0 in dead columns
+        d[:, n_alive:] = 0.0
+        d[0::2, n_alive:] = -0.0
+        if dtype == "BF16":
+            tensors[f"layers.0.mixer.experts.{e}.down_proj.weight"] = (f32_to_bf16_u16(d), "BF16")
+            tensors[f"layers.0.mixer.experts.{e}.up_proj.weight"] = (f32_to_bf16_u16(u), "BF16")
+        else:
+            tensors[f"layers.0.mixer.experts.{e}.down_proj.weight"] = (d, "F32")
+            tensors[f"layers.0.mixer.experts.{e}.up_proj.weight"] = (u, "F32")
+    write_safetensors_file(root / "model.safetensors", tensors)
+
+
+def test_end_to_end_moe_roundtrip_uniform_and_ragged(tmp_path: Path):
+    src = tmp_path / "src_moe"
+    _make_synthetic_moe(src, dtype="BF16")
+
+    # 1. Scan
+    rep = scan_target(src, mode="exhaustive")
+    assert rep["coverage"] == "exhaustive"
+    assert rep["summary"]["dead_neurons"] == (64 - 16) + (64 - 12) + (64 - 48)
+    assert rep["summary"]["neg_zero_elems"] > 0
+
+    # 2. Dry run writes nothing
+    dry_out = tmp_path / "dry_out"
+    dry = prune_model(src, dry_out, mode="exact", layout="uniform", align=16, dry_run=True)
+    assert dry["dry_run"] is True
+    assert not dry_out.exists()
+    assert dry["ragged_saved_gib"] > dry["uniform_saved_gib"]
+
+    # 3. Uniform prune + verify
+    uni_out = tmp_path / "uni_out"
+    prune_model(src, uni_out, mode="exact", layout="uniform", align=16)
+    uni_cfg = json.loads((uni_out / "config.json").read_text(encoding="utf-8"))
+    assert uni_cfg["moe_intermediate_size"] == 48
+    v_uni = verify_pruned_model(src, uni_out, samples=16, seed=0)
+    assert v_uni["passed"] is True
+    assert v_uni["max_abs_err"] == 0.0
+    assert v_uni["min_cosine_sim"] == pytest.approx(1.0, abs=1e-9)
+
+    # 4. Ragged prune + verify
+    rag_out = tmp_path / "rag_out"
+    prune_model(src, rag_out, mode="exact", layout="ragged", align=16)
+    manifest = json.loads((rag_out / "weight_xray_ragged_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["layers"]["0"]["widths"] == [16, 16, 48]
+    v_rag = verify_pruned_model(src, rag_out, samples=16, seed=0)
+    assert v_rag["passed"] is True
+    assert v_rag["min_cosine_sim"] >= 0.999999
+    assert v_rag["max_rel_l2"] <= 1e-5
+    assert v_rag["max_abs_err"] <= 1e-5
+
+
+def test_mxfp4_safety_refusal(tmp_path: Path):
+    src = tmp_path / "mxfp4_src"
+    src.mkdir()
+    w = np.full((16, 32), 0x11, dtype=np.uint8)
+    write_safetensors_file(src / "model.safetensors", {"layers.0.mlp.down_proj.weight": (w, "U8")})
+    with pytest.raises(ValueError, match="allow-reblock"):
+        prune_model(src, tmp_path / "out", layout="uniform", dry_run=True)
+
+
+def test_near_zero_safety_refusal_without_paired_up(tmp_path: Path):
+    src = tmp_path / "dense_no_up"
+    src.mkdir()
+    d = np.ones((16, 32), dtype=np.float32) * 0.1
+    d[:, :4] = 1e-16
+    write_safetensors_file(src / "model.safetensors", {"layers.0.mlp.down_proj.weight": (d, "F32")})
+    with pytest.raises(ValueError, match="paired up_proj/w1"):
+        prune_model(src, tmp_path / "out", mode="near-zero", layout="uniform", dry_run=True)
+
+
+def _write_synthetic_gguf(path: Path) -> None:
+    def gguf_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    # GGUF v3, 1 tensor, 1 KV ("general.architecture" = "llama")
+    buf = bytearray()
+    buf += b"GGUF"
+    buf += struct.pack("<IQQ", 3, 1, 1)
+    buf += gguf_str("general.architecture") + struct.pack("<I", 8) + gguf_str("llama")
+    buf += gguf_str("blk.0.ffn_down.weight")
+    buf += struct.pack("<I", 2) + struct.pack("<QQ", 64, 32)
+    buf += struct.pack("<IQ", 12, 0)  # Q4_K, offset 0
+    path.write_bytes(bytes(buf))
+
+
+def test_gguf_metadata_reader(tmp_path: Path):
+    gpath = tmp_path / "tiny.gguf"
+    _write_synthetic_gguf(gpath)
+    info = inspect_gguf(gpath)
+    assert info["architecture"] == "llama"
+    assert info["tensor_count"] == 1
+    assert info["type_counts"] == {"Q4_K": 1}
+    rep = scan_target(gpath)
+    assert rep["kind"] == "gguf"
+    assert "dequantization" in rep["gguf"]["note"]
+
+
+def test_html_svg_and_web_ui_smoke(tmp_path: Path):
+    src = tmp_path / "src_moe"
+    _make_synthetic_moe(src, dtype="BF16")
+    rep = scan_target(src, mode="quick")
+
+    html = render_html(rep)
+    assert "<!DOCTYPE html>" in html
+    assert "#FF4D00" in html
+    assert "#F4F4F6" in html
+    assert "@lasse_ai" in html and "@niklaslenz_ai" in html and "@AktorLab" in html
+    assert "cdn." not in html.lower()
+
+    svg = render_svg(rep)
+    assert svg.startswith("<svg") and svg.strip().endswith("</svg>")
+    assert "@lasse_ai" in svg and "@niklaslenz_ai" in svg and "@AktorLab" in svg
+
+    srv = create_server(host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as r:
+            health = json.loads(r.read().decode("utf-8"))
+            assert health["status"] == "ok"
+            assert health["gpu_used"] is False
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+            spa = r.read().decode("utf-8")
+            assert "Dead-Weight Scanner" in spa
+    finally:
+        srv.shutdown()
+        srv.server_close()

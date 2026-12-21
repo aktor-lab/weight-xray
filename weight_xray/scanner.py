@@ -1,0 +1,687 @@
+"""
+Unified forensic dead-weight scanner for Hugging Face repos and local models.
+
+Supports:
+  - Remote Hugging Face HTTP Range streaming (zero full shard downloads, zero weights saved).
+  - Local directory & single-file .safetensors scanning (bounded low-RAM reads).
+  - Basic .gguf metadata inspection (header + tensor directory + clear quantization note).
+  - Modes: quick, deep (stratified two-stage with unbiased layer-weighted aggregation), exhaustive.
+  - Paired up_proj/w1 <-> down_proj/w2 verification for near-zero dying-neuron diagnostics.
+  - Savings breakdown: unaligned vs ragged (32/128) vs uniform (32/128) with outlier warnings.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+from . import __version__
+from .arch import ModelPlan, detect_model_plan, find_scale_key
+from .formats import (
+    analyze_tensor,
+    bytes_per_element,
+    compute_layer_weighted_summary,
+    compute_savings_breakdown,
+    summarize_records,
+)
+from .hf_range import HFRangeClient
+from .safetensors_io import (
+    inspect_gguf,
+    load_local_safetensors_index,
+    parse_safetensors_header,
+    read_tensor_slice_raw,
+)
+
+ProgressFn = Callable[[dict[str, Any]], None]
+
+
+def _resolve_out_axis(eff_shape: tuple[int, int], hidden_size: int | None, default_axis: int = 0) -> int:
+    rows, cols = eff_shape
+    if hidden_size is not None:
+        if rows == hidden_size and cols != hidden_size:
+            return 0
+        if cols == hidden_size and rows != hidden_size:
+            return 1
+    return default_axis
+
+
+def _pick_even(items: list[int], count: int) -> list[int]:
+    if not items or count <= 0:
+        return []
+    if count >= len(items):
+        return list(items)
+    idx = sorted(set(np.linspace(0, len(items) - 1, count, dtype=int).tolist()))
+    return [items[i] for i in idx]
+
+
+def _emit(cb: ProgressFn | None, **payload: Any) -> None:
+    if cb is not None:
+        cb(payload)
+
+
+def _is_remote_repo(target: str) -> bool:
+    p = Path(target)
+    if p.exists():
+        return False
+    # Repo IDs look like "org/name"
+    return "/" in target and not target.startswith(("/", ".", "~"))
+
+
+def _build_honest_catches(
+    plan: ModelPlan,
+    summary: dict[str, Any],
+    unbiased: dict[str, Any],
+    savings: dict[str, Any],
+    paired_checks: list[dict[str, Any]],
+    mode: str,
+) -> list[str]:
+    catches: list[str] = []
+
+    if summary.get("neg_zero_elems", 0) > 0:
+        share = summary.get("neg_zero_share_pct", 0.0)
+        catches.append(
+            f"Sign-bit trap caught: {summary['neg_zero_elems']:,} exact-zero elements ({share:.1f}% of zeros) "
+            "are IEEE/FP4 -0.0. Naive `== 0x00` scans miss them completely."
+        )
+
+    if summary.get("dead_neuron_pct", 0.0) == 0.0 and (summary.get("zero_elem_pct", 0.0) > 5.0):
+        catches.append(
+            f"Normal quantization rounding: {summary['zero_elem_pct']:.2f}% individual elements are exact zero, "
+            "yet 0.0000% of full neuron columns are dead. Do not confuse quantized element zeros with dead neurons."
+        )
+
+    nz = summary.get("near_zero")
+    if nz and unbiased.get("dead_neuron_pct", 0.0) < 0.05 and (unbiased.get("near_zero_rms_pct") or 0.0) > 0.1:
+        catches.append(
+            f"BF16/FP16 decay plateau: exact-zero dead neurons are {unbiased['dead_neuron_pct']:.4f}%, "
+            f"but unbiased layer-weighted near-zero (rms < {nz['rms_thresh']:.0e}) is {unbiased['near_zero_rms_pct']:.2f}%. "
+            "Weight decay often parks dead relu2 neurons near 1e-19..1e-15 instead of literal 0.0."
+        )
+
+    if mode == "deep" and abs(unbiased.get("sampling_bias_pp", 0.0)) >= 0.05:
+        catches.append(
+            f"Sampling-bias correction applied: naive pooled average gives {unbiased['naive_pooled_dead_pct']:.4f}% "
+            f"vs unbiased layer-weighted {unbiased['dead_neuron_pct']:.4f}% "
+            f"({unbiased['sampling_bias_pp']:+.4f} pp bias from Phase 2 hot-layer escalation)."
+        )
+
+    sc = summary.get("scale_stats")
+    if sc and sc.get("zero_scale_blocks", 0) > 0:
+        catches.append(
+            f"Zero scale blocks detected: {sc['zero_scale_blocks']:,} / {sc['total_scale_blocks']:,} "
+            f"({sc['zero_scale_pct']:.3f}%) {sc['sample_scale_dtype']} scale blocks are zero, "
+            f"raising effective dead neurons from {unbiased['dead_neuron_pct']:.4f}% to {unbiased['effective_dead_neuron_pct']:.4f}%."
+        )
+
+    if savings.get("outlier_warning"):
+        catches.append(savings["outlier_warning"])
+
+    if paired_checks:
+        both_e = sum(c["both_exact_dead"] for c in paired_checks if c.get("both_exact_dead") is not None)
+        dn_e = sum(c["down_exact_dead"] for c in paired_checks)
+        if dn_e > 0 and both_e == 0:
+            catches.append(
+                f"Asymmetric collapse: w2/down_proj has {dn_e} exact-dead neurons across spot-checked pairs, "
+                "while paired w1/up_proj rows remain non-zero. Their outputs still multiply by zero and can be pruned together."
+            )
+        elif dn_e > 0 and both_e > 0:
+            catches.append(
+                f"Symmetric paired collapse: {both_e}/{dn_e} spot-checked dead down_proj neurons are also dead in up_proj."
+            )
+
+    if not catches:
+        catches.append(
+            "Clean checkpoint on sampled checks: no dead-neuron collapse, sign-bit traps, or zero-scale blocks detected."
+        )
+    return catches
+
+
+def _scan_gguf_target(path: Path, t0: float) -> dict[str, Any]:
+    info = inspect_gguf(path)
+    return {
+        "schema_version": "weight-xray/v0.1",
+        "tool_version": __version__,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "target": str(path),
+        "source": "local_gguf",
+        "mode": "metadata",
+        "coverage": "metadata_only",
+        "arch_family": info["architecture"],
+        "kind": "gguf",
+        "activation": "unknown",
+        "hidden_size": None,
+        "intermediate_size": None,
+        "network_bytes_downloaded": 0,
+        "network_mb_downloaded": 0.0,
+        "elapsed_sec": round(time.time() - t0, 3),
+        "gguf": {
+            "gguf_version": info["gguf_version"],
+            "model_name": info["model_name"],
+            "tensor_count": info["tensor_count"],
+            "kv_count": info["kv_count"],
+            "type_counts": info["type_counts"],
+            "quantized_types": info["quantized_types"],
+            "file_size_bytes": info["file_size_bytes"],
+            "total_est_tensor_bytes": info["total_est_tensor_bytes"],
+            "tensors_sample": info["tensors_sample"],
+            "note": info["note"],
+        },
+        "summary": {
+            "sampled_tensors": 0,
+            "total_bytes": info["total_est_tensor_bytes"],
+            "dead_bytes": 0,
+            "total_elems": 0,
+            "pos_zero_elems": 0,
+            "neg_zero_elems": 0,
+            "zero_elems": 0,
+            "zero_elem_pct": 0.0,
+            "neg_zero_share_pct": 0.0,
+            "neurons": 0,
+            "dead_neurons": 0,
+            "dead_neuron_pct": 0.0,
+            "effective_dead_neurons": 0,
+            "effective_dead_neuron_pct": 0.0,
+            "blocks32": 0,
+            "dead_blocks32": 0,
+            "dead_block32_pct": 0.0,
+        },
+        "unbiased": {
+            "dead_neuron_pct": 0.0,
+            "effective_dead_neuron_pct": 0.0,
+            "near_zero_rms_pct": None,
+            "zero_elem_pct": 0.0,
+            "total_est_neurons": 0,
+            "est_dead_neurons": 0.0,
+            "est_effective_dead_neurons": 0.0,
+            "est_near_zero_neurons": None,
+            "naive_pooled_dead_pct": 0.0,
+            "sampling_bias_pp": 0.0,
+        },
+        "savings": compute_savings_breakdown([]),
+        "per_layer": [],
+        "paired_up_proj_checks": [],
+        "honest_catches": [info["note"]],
+    }
+
+
+def _scan_mode_budget(mode: str, is_remote: bool, n_layers: int) -> dict[str, int]:
+    if mode == "quick":
+        return {
+            "layers": min(n_layers, 8 if is_remote else 12),
+            "p1_experts": 2 if is_remote else 4,
+            "p2_experts": 2 if is_remote else 4,
+            "paired": 2,
+        }
+    if mode == "deep":
+        return {
+            "layers": n_layers,
+            "p1_experts": 4,
+            "p2_experts": 16,
+            "paired": 4,
+        }
+    if mode == "exhaustive":
+        return {
+            "layers": n_layers,
+            "p1_experts": 10**6,
+            "p2_experts": 10**6,
+            "paired": 8,
+        }
+    raise ValueError(f"Unsupported scan mode: {mode} (expected quick, deep, or exhaustive)")
+
+
+def scan_target(
+    target: str | Path,
+    mode: str = "quick",
+    dtype: str = "auto",
+    rms_thresh: float = 1e-4,
+    max_gb: float = 2.0,
+    workers: int = 8,
+    progress_cb: ProgressFn | None = None,
+) -> dict[str, Any]:
+    """
+    Scan a Hugging Face repo ID, local safetensors directory/file, or local .gguf file.
+    Returns a JSON-serializable forensic report dict.
+    """
+    t0 = time.time()
+    target_str = str(target).strip()
+    is_remote = _is_remote_repo(target_str)
+
+    if not is_remote:
+        p = Path(target_str)
+        if p.is_file() and p.suffix.lower() == ".gguf":
+            _emit(progress_cb, stage="gguf", message=f"Inspecting GGUF metadata: {p.name}", pct=50)
+            rep = _scan_gguf_target(p, t0)
+            _emit(progress_cb, stage="done", message="GGUF inspection complete", pct=100)
+            return rep
+
+    cap_bytes = int(float(max_gb) * (1024 ** 3))
+    client: HFRangeClient | None = None
+    local_root: Path | None = None
+    local_hdr_cache: dict[str, tuple[int, dict[str, Any]]] = {}
+
+    _emit(progress_cb, stage="index", message=f"Loading metadata index for {target_str}", pct=5)
+
+    if is_remote:
+        client = HFRangeClient(target_str, cap_bytes=cap_bytes, workers=workers)
+        wm, cfg = client.fetch_index()
+        source = "hf_http_range"
+    else:
+        local_root, wm, cfg = load_local_safetensors_index(target_str)
+        source = "local_safetensors"
+
+    plan = detect_model_plan(wm, cfg)
+    all_layers = plan.layer_ids
+    if not all_layers:
+        raise ValueError(
+            f"Could not locate MLP/MoE down_proj or w2 weight tensors in {target_str}. "
+            f"Found {len(wm)} tensors in weight_map."
+        )
+
+    budget = _scan_mode_budget(mode, is_remote, len(all_layers))
+    target_layers = _pick_even(all_layers, budget["layers"])
+    _emit(
+        progress_cb,
+        stage="plan",
+        message=f"Detected {plan.arch_family} ({plan.kind}), {len(all_layers)} layers; scanning {len(target_layers)}",
+        pct=10,
+        arch=plan.arch_family,
+        kind=plan.kind,
+        layers_total=len(all_layers),
+    )
+
+    def ensure_shard_headers(shards: list[str]) -> dict[str, tuple[int, dict[str, Any]]]:
+        if is_remote:
+            assert client is not None
+            return client.ensure_headers(shards)
+        assert local_root is not None
+        for sh in sorted(set(shards)):
+            full = str(local_root / sh)
+            if full not in local_hdr_cache:
+                local_hdr_cache[full] = parse_safetensors_header(full)
+        return {sh: local_hdr_cache[str(local_root / sh)] for sh in set(shards)}
+
+    def fetch_raw_and_info(key: str, hdrs: dict[str, tuple[int, dict[str, Any]]]) -> tuple[bytes, str, tuple[int, ...]]:
+        sh = wm[key]
+        ds, meta = hdrs[sh]
+        info = meta[key]
+        if is_remote:
+            assert client is not None
+            raw = client.fetch_tensor_raw(sh, info)
+        else:
+            assert local_root is not None
+            s0, s1 = info["data_offsets"]
+            raw = read_tensor_slice_raw(local_root / sh, ds, s0, s1)
+        return raw, info["dtype"], tuple(int(s) for s in info["shape"])
+
+    def fetch_slice_raw(
+        key: str,
+        hdrs: dict[str, tuple[int, dict[str, Any]]],
+        rel_start: int,
+        rel_end: int,
+    ) -> tuple[bytes, str, tuple[int, ...]]:
+        sh = wm[key]
+        ds, meta = hdrs[sh]
+        info = meta[key]
+        if is_remote:
+            assert client is not None
+            raw = client.fetch_tensor_slice_raw(sh, info, rel_start, rel_end)
+        else:
+            assert local_root is not None
+            s0, _ = info["data_offsets"]
+            raw = read_tensor_slice_raw(local_root / sh, ds, s0 + rel_start, s0 + rel_end)
+        return raw, info["dtype"], tuple(int(s) for s in info["shape"])
+
+    def analyze_item_2d(
+        key: str,
+        hdrs: dict[str, tuple[int, dict[str, Any]]],
+        default_out_axis: int = 0,
+        fetch_scale: bool = True,
+    ) -> dict[str, Any]:
+        raw, st_dtype, shape = fetch_raw_and_info(key, hdrs)
+        eff_dt = st_dtype if dtype == "auto" else dtype.upper()
+        if eff_dt == "MXFP4" or eff_dt == "NVFP4":
+            eff_dt = st_dtype if st_dtype in ("U8", "I8") else "U8"
+        elif eff_dt == "FP8":
+            eff_dt = st_dtype if st_dtype in ("F8_E4M3", "F8_E5M2") else "F8_E4M3"
+
+        eff_cols = shape[1] * 2 if eff_dt in ("U8", "I8") else shape[1]
+        out_axis = _resolve_out_axis((shape[0], eff_cols), plan.hidden_size, default_axis=default_out_axis)
+
+        sc_raw = sc_dt = sc_shape = None
+        if fetch_scale and eff_dt in ("U8", "I8"):
+            skey = find_scale_key(wm, key)
+            if skey:
+                s_hdrs = ensure_shard_headers([wm[skey]])
+                sc_raw, sc_dt, sc_shape = fetch_raw_and_info(skey, s_hdrs)
+
+        return analyze_tensor(
+            raw,
+            eff_dt,
+            shape,
+            out_axis=out_axis,
+            scale_raw=sc_raw,
+            scale_dtype=sc_dt,
+            scale_shape=sc_shape,
+            rms_thresh=rms_thresh,
+            keep_masks=True,
+        )
+
+    all_recs: list[dict[str, Any]] = []
+    recs_by_layer: dict[int, dict[int, dict[str, Any]]] = {L: {} for L in target_layers}
+    total_experts_by_layer: dict[int, int] = {}
+    escalated_layers: list[int] = []
+    paired_checks: list[dict[str, Any]] = []
+    layer_alive_widths: list[dict[str, Any]] = []
+
+    if plan.kind == "moe_2d":
+        p1_plan: list[tuple[int, int, str]] = []
+        needed_shards: list[str] = []
+        for L in target_layers:
+            exps = sorted(plan.routed_down[L])
+            total_experts_by_layer[L] = len(exps)
+            chosen = _pick_even(exps, budget["p1_experts"])
+            for E in chosen:
+                k = plan.routed_down[L][E]
+                p1_plan.append((L, E, k))
+                needed_shards.append(wm[k])
+                sk = find_scale_key(wm, k)
+                if sk:
+                    needed_shards.append(wm[sk])
+
+        hdrs = ensure_shard_headers(needed_shards)
+        _emit(progress_cb, stage="phase1", message=f"Scanning {len(p1_plan)} expert matrices (Phase 1)", pct=20)
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = {}
+            for L, E, k in p1_plan:
+                if is_remote and client is not None:
+                    sh = wm[k]
+                    info = hdrs[sh][1][k]
+                    sz = info["data_offsets"][1] - info["data_offsets"][0]
+                    if client.tracker.get() > 0 and not client.tracker.can_fit(sz):
+                        continue
+                futs[ex.submit(analyze_item_2d, k, hdrs, 0, True)] = (L, E)
+            for fut in as_completed(futs):
+                L, E = futs[fut]
+                rec = fut.result()
+                recs_by_layer[L][E] = rec
+                done += 1
+                if done % max(1, len(futs) // 8) == 0 or done == len(futs):
+                    _emit(
+                        progress_cb,
+                        stage="phase1",
+                        message=f"Phase 1: {done}/{len(futs)} tensors",
+                        pct=20 + int(45 * done / max(1, len(futs))),
+                        bytes_downloaded=client.tracker.get() if client else 0,
+                    )
+
+        # Phase 2 escalation for deep mode
+        if mode == "deep":
+            p2_plan: list[tuple[int, int, str]] = []
+            est_extra = 0
+            for L in target_layers:
+                lrecs = list(recs_by_layer[L].values())
+                if not lrecs:
+                    continue
+                ls = summarize_records(lrecs)
+                hot = (
+                    ls["dead_neuron_pct"] > 0.1
+                    or ls["effective_dead_neuron_pct"] > 0.1
+                    or (ls.get("near_zero", {}).get("rms_lt_thresh_pct", 0.0) > 0.5)
+                )
+                if not hot:
+                    continue
+                escalated_layers.append(L)
+                exps = sorted(plan.routed_down[L])
+                already = set(recs_by_layer[L].keys())
+                eb = lrecs[0]["total_bytes"]
+                for E in _pick_even(exps, budget["p2_experts"]):
+                    if E in already:
+                        continue
+                    if is_remote and client is not None and (client.tracker.get() + est_extra + eb > cap_bytes):
+                        break
+                    p2_plan.append((L, E, plan.routed_down[L][E]))
+                    est_extra += eb
+
+            if p2_plan:
+                _emit(
+                    progress_cb,
+                    stage="phase2",
+                    message=f"Escalating {len(escalated_layers)} hot layers (+{len(p2_plan)} tensors)",
+                    pct=70,
+                )
+                s2 = [wm[k] for _, _, k in p2_plan]
+                for _, _, k in p2_plan:
+                    sk = find_scale_key(wm, k)
+                    if sk:
+                        s2.append(wm[sk])
+                hdrs.update(ensure_shard_headers(s2))
+                with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+                    futs = {ex.submit(analyze_item_2d, k, hdrs, 0, True): (L, E) for L, E, k in p2_plan}
+                    for fut in as_completed(futs):
+                        L, E = futs[fut]
+                        recs_by_layer[L][E] = fut.result()
+
+        # Paired up_proj spot-checks
+        if budget["paired"] > 0 and plan.routed_up:
+            pairs: list[tuple[int, int, str]] = []
+            cand_layers = [L for L in target_layers if recs_by_layer[L]]
+            if cand_layers:
+                pick_l = list(dict.fromkeys([cand_layers[0], cand_layers[len(cand_layers) // 2], cand_layers[-1]]))
+                # Include peak dead/near-zero layer
+                peak_l = max(
+                    cand_layers,
+                    key=lambda L: (
+                        summarize_records(list(recs_by_layer[L].values()))["dead_neuron_pct"],
+                        summarize_records(list(recs_by_layer[L].values())).get("near_zero", {}).get("rms_lt_thresh_pct", 0.0),
+                    ),
+                )
+                if peak_l not in pick_l:
+                    pick_l.append(peak_l)
+                for L in pick_l:
+                    for E in sorted(recs_by_layer[L].keys()):
+                        if (L, E) in plan.routed_up and len(pairs) < budget["paired"]:
+                            pairs.append((L, E, plan.routed_up[(L, E)]))
+                            break
+            if pairs:
+                hdrs.update(ensure_shard_headers([wm[k] for _, _, k in pairs]))
+                with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+                    futs = {ex.submit(analyze_item_2d, k, hdrs, 1, True): (L, E) for L, E, k in pairs}
+                    for fut in as_completed(futs):
+                        L, E = futs[fut]
+                        up_rec = fut.result()
+                        dn_rec = recs_by_layer[L][E]
+                        same_n = up_rec["neurons"] == dn_rec["neurons"]
+                        both_exact = (
+                            int(np.count_nonzero(up_rec["dead_mask"] & dn_rec["dead_mask"])) if same_n else None
+                        )
+                        both_near = None
+                        if same_n and "near_stats" in up_rec and "near_stats" in dn_rec:
+                            both_near = int(
+                                np.count_nonzero(
+                                    up_rec["near_stats"]["near_thresh_mask"] & dn_rec["near_stats"]["near_thresh_mask"]
+                                )
+                            )
+                        paired_checks.append(
+                            {
+                                "layer": L,
+                                "expert": E,
+                                "neurons": dn_rec["neurons"],
+                                "down_exact_dead": dn_rec["dead_neurons"],
+                                "up_exact_dead": up_rec["dead_neurons"],
+                                "both_exact_dead": both_exact,
+                                "down_near_thresh": dn_rec["near_stats"]["rms_lt_thresh"] if "near_stats" in dn_rec else None,
+                                "up_near_thresh": up_rec["near_stats"]["rms_lt_thresh"] if "near_stats" in up_rec else None,
+                                "both_near_thresh": both_near,
+                            }
+                        )
+                paired_checks.sort(key=lambda x: (x["layer"], x["expert"]))
+
+    elif plan.kind == "moe_3d":
+        needed_shards = [wm[plan.fused_down[L]] for L in target_layers]
+        hdrs = ensure_shard_headers(needed_shards)
+        for idx_l, L in enumerate(target_layers):
+            k = plan.fused_down[L]
+            sh = wm[k]
+            info = hdrs[sh][1][k]
+            shape = info["shape"]
+            st_dtype = info["dtype"]
+            if len(shape) != 3:
+                continue
+            E_tot = int(shape[0])
+            total_experts_by_layer[L] = E_tot
+            sub_shape = (int(shape[1]), int(shape[2]))
+            bpe = bytes_per_element(st_dtype)
+            eb = int(round(sub_shape[0] * sub_shape[1] * (2 if st_dtype in ("U8", "I8") else 1) * bpe))
+            # Exact per-expert byte size from tensor offset
+            total_b = info["data_offsets"][1] - info["data_offsets"][0]
+            eb = total_b // E_tot
+            chosen_e = _pick_even(list(range(E_tot)), budget["p1_experts"])
+            for E in chosen_e:
+                if is_remote and client is not None and client.tracker.get() > 0 and not client.tracker.can_fit(eb):
+                    break
+                raw, _, _ = fetch_slice_raw(k, hdrs, E * eb, (E + 1) * eb)
+                eff_cols = sub_shape[1] * 2 if st_dtype in ("U8", "I8") else sub_shape[1]
+                out_axis = _resolve_out_axis((sub_shape[0], eff_cols), plan.hidden_size, default_axis=0)
+                recs_by_layer[L][E] = analyze_tensor(
+                    raw, st_dtype, sub_shape, out_axis=out_axis, rms_thresh=rms_thresh, keep_masks=True
+                )
+            _emit(
+                progress_cb,
+                stage="phase1",
+                message=f"Scanned layer {L} ({len(recs_by_layer[L])}/{E_tot} experts)",
+                pct=15 + int(70 * (idx_l + 1) / max(1, len(target_layers))),
+            )
+
+    elif plan.kind == "dense":
+        needed_shards = [wm[plan.dense_down[L]] for L in target_layers]
+        hdrs = ensure_shard_headers(needed_shards)
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = {}
+            for L in target_layers:
+                total_experts_by_layer[L] = 1
+                k = plan.dense_down[L]
+                if is_remote and client is not None:
+                    info = hdrs[wm[k]][1][k]
+                    sz = info["data_offsets"][1] - info["data_offsets"][0]
+                    if client.tracker.get() > 0 and not client.tracker.can_fit(sz):
+                        continue
+                futs[ex.submit(analyze_item_2d, k, hdrs, 0, True)] = L
+            done = 0
+            for fut in as_completed(futs):
+                L = futs[fut]
+                recs_by_layer[L][0] = fut.result()
+                done += 1
+                _emit(
+                    progress_cb,
+                    stage="phase1",
+                    message=f"Dense layer {done}/{len(futs)}",
+                    pct=20 + int(65 * done / max(1, len(futs))),
+                )
+
+    # Assemble per-layer stats and savings breakdown
+    per_layer: list[dict[str, Any]] = []
+    for L in target_layers:
+        lrecs = [recs_by_layer[L][E] for E in sorted(recs_by_layer[L])]
+        if not lrecs:
+            continue
+        all_recs.extend(lrecs)
+        ls = summarize_records(lrecs)
+        n_e_tot = total_experts_by_layer.get(L, len(lrecs))
+        eb = lrecs[0]["total_bytes"]
+        est_layer_bytes = eb * n_e_tot
+        est_layer_gib = est_layer_bytes / (1024 ** 3)
+        est_dead_gib = est_layer_gib * (ls["dead_neuron_pct"] / 100.0)
+        alive_widths = [r["neurons"] - r["effective_dead_neurons"] for r in lrecs]
+        bpe = bytes_per_element(lrecs[0]["dtype"])
+        out_axis = lrecs[0]["out_axis"]
+        bpn = lrecs[0]["eff_shape"][out_axis] * bpe
+        layer_alive_widths.append(
+            {
+                "layer": L,
+                "total_width": lrecs[0]["neurons"],
+                "alive_widths": alive_widths,
+                "bytes_per_neuron": bpn,
+            }
+        )
+        dead_pcts = [100.0 * r["dead_neurons"] / r["neurons"] if r["neurons"] else 0.0 for r in lrecs]
+        entry: dict[str, Any] = {
+            "layer": L,
+            "dtype": lrecs[0]["dtype"],
+            "raw_shape": lrecs[0]["raw_shape"],
+            "eff_shape": lrecs[0]["eff_shape"],
+            "sampled_experts": len(lrecs),
+            "total_experts": n_e_tot,
+            "escalated": L in escalated_layers,
+            "zero_elem_pct": round(ls["zero_elem_pct"], 6),
+            "pos_zero": ls["pos_zero_elems"],
+            "neg_zero": ls["neg_zero_elems"],
+            "dead_neurons": ls["dead_neurons"],
+            "neurons": ls["neurons"],
+            "dead_neuron_pct": round(ls["dead_neuron_pct"], 6),
+            "effective_dead_neurons": ls["effective_dead_neurons"],
+            "effective_dead_neuron_pct": round(ls["effective_dead_neuron_pct"], 6),
+            "dead_blocks32": ls["dead_blocks32"],
+            "est_layer_gib": round(est_layer_gib, 4),
+            "est_dead_gib": round(est_dead_gib, 4),
+            "min_alive": int(min(alive_widths)),
+            "max_alive": int(max(alive_widths)),
+            "mean_alive": round(float(np.mean(alive_widths)), 1),
+            "expert_dead_pct_range": [round(min(dead_pcts), 2), round(max(dead_pcts), 2)],
+        }
+        if "near_zero" in ls:
+            entry["near_zero"] = ls["near_zero"]
+        if "scale_stats" in ls:
+            entry["scale_stats"] = ls["scale_stats"]
+        per_layer.append(entry)
+
+    summary = summarize_records(all_recs)
+    unbiased = compute_layer_weighted_summary(per_layer)
+    # Factor=2 approximates up+down (or w1+w2) compaction for reporting
+    savings = compute_savings_breakdown(layer_alive_widths, bytes_per_neuron_factor=1.0)
+
+    is_exhaustive = (
+        mode == "exhaustive"
+        and len(per_layer) == len(all_layers)
+        and all(x["sampled_experts"] == x["total_experts"] for x in per_layer)
+    )
+    coverage = "exhaustive" if is_exhaustive else "sampled"
+
+    catches = _build_honest_catches(plan, summary, unbiased, savings, paired_checks, mode)
+    net_bytes = client.tracker.get() if client else 0
+
+    _emit(progress_cb, stage="done", message="Scan complete", pct=100, bytes_downloaded=net_bytes)
+
+    return {
+        "schema_version": "weight-xray/v0.1",
+        "tool_version": __version__,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "target": target_str,
+        "source": source,
+        "mode": mode,
+        "coverage": coverage,
+        "arch_family": plan.arch_family,
+        "kind": plan.kind,
+        "activation": plan.activation,
+        "hidden_size": plan.hidden_size,
+        "intermediate_size": plan.intermediate_size,
+        "layers_total": len(all_layers),
+        "layers_scanned": len(per_layer),
+        "escalated_layers": escalated_layers,
+        "rms_thresh": rms_thresh,
+        "network_bytes_downloaded": net_bytes,
+        "network_mb_downloaded": round(net_bytes / 1e6, 2),
+        "elapsed_sec": round(time.time() - t0, 3),
+        "summary": summary,
+        "unbiased": unbiased,
+        "savings": savings,
+        "per_layer": per_layer,
+        "paired_up_proj_checks": paired_checks,
+        "honest_catches": catches,
+    }
