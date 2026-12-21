@@ -321,10 +321,10 @@ def render_timeline_dot_matrix_svg(entries: list[dict[str, Any]], title: str = "
     row_h = 34
     top_y = 160
     n = max(1, len(entries))
-    w = 1360
+    w = 1480
     h = max(460, top_y + n * row_h + 90)
     dots_cols = 20
-    grid_x = 460
+    grid_x = 570
     grid_w = 560
     dx = grid_w / dots_cols
 
@@ -332,8 +332,8 @@ def render_timeline_dot_matrix_svg(entries: list[dict[str, Any]], title: str = "
     for i, e in enumerate(entries):
         cy = top_y + i * row_h + row_h * 0.5
         label = str(e.get("short_name") or e.get("target") or f"model_{i}")
-        if len(label) > 42:
-            label = label[:39] + "..."
+        if len(label) > 40:
+            label = label[:37] + "..."
         status = str(e.get("status", "ok"))
         eff = float(e.get("effective_dead_pct", 0.0) or 0.0)
         near = float(e.get("near_zero_pct", 0.0) or 0.0)
@@ -350,7 +350,7 @@ def render_timeline_dot_matrix_svg(entries: list[dict[str, Any]], title: str = "
             f'<text x="64" y="{cy + 4:.1f}" font-family="ui-monospace, monospace" font-size="12" fill="#0A0A0C">{html_mod.escape(label)}</text>'
         )
         rows_svg.append(
-            f'<text x="444" y="{cy + 4:.1f}" font-family="ui-monospace, monospace" font-size="11" fill="#7A7E88" text-anchor="end">{html_mod.escape(fmt)}</text>'
+            f'<text x="548" y="{cy + 4:.1f}" font-family="ui-monospace, monospace" font-size="11" fill="#7A7E88" text-anchor="end">{html_mod.escape(fmt)}</text>'
         )
 
         for c in range(dots_cols):
@@ -405,10 +405,10 @@ def render_timeline_dot_matrix_png(
     row_h = 34
     top_y = 160
     n = max(1, len(entries))
-    w = 1360
+    w = 1480
     h = max(460, top_y + n * row_h + 90)
     dots_cols = 20
-    grid_x = 460
+    grid_x = 570
     grid_w = 560
     dx = grid_w / dots_cols
 
@@ -422,7 +422,7 @@ def render_timeline_dot_matrix_png(
     f_sm = _load_pil_font(11)
 
     draw.text((84, 52), "AKTOR LAB // CHRONOLOGICAL AUDIT TIMELINE", fill=(74, 77, 85), font=f_eyebrow)
-    draw.text((64, 78), title[:72], fill=(10, 10, 12), font=f_title)
+    draw.text((64, 78), title[:76], fill=(10, 10, 12), font=f_title)
     draw.text(
         (64, 118),
         "Orange = dead / near-zero %  |  Ink = alive  |  Gray = gated / unavailable  |  Zero shards downloaded",
@@ -433,7 +433,7 @@ def render_timeline_dot_matrix_png(
 
     for i, e in enumerate(entries):
         cy = top_y + i * row_h + row_h * 0.5
-        label = str(e.get("short_name") or e.get("target") or f"model_{i}")[:42]
+        label = str(e.get("short_name") or e.get("target") or f"model_{i}")[:40]
         status = str(e.get("status", "ok"))
         eff = float(e.get("effective_dead_pct", 0.0) or 0.0)
         near = float(e.get("near_zero_pct", 0.0) or 0.0)
@@ -445,7 +445,10 @@ def render_timeline_dot_matrix_png(
 
         draw.line([(64, cy + row_h * 0.5), (w - 64, cy + row_h * 0.5)], fill=(236, 238, 242), width=1)
         draw.text((64, cy - 6), label, fill=(10, 10, 12), font=f_sm)
-        draw.text((390, cy - 6), fmt[:8], fill=(122, 126, 136), font=f_sm)
+        # Right-align format label against grid_x with generous room for compressed-tensors / safetensors
+        bbox = draw.textbbox((0, 0), fmt, font=f_sm)
+        fmt_w = bbox[2] - bbox[0]
+        draw.text((max(360, grid_x - 22 - fmt_w), cy - 6), fmt, fill=(122, 126, 136), font=f_sm)
         for c in range(dots_cols):
             cx = grid_x + (c + 0.5) * dx
             if status != "ok":
