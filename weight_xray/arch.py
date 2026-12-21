@@ -17,48 +17,50 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
-# End-anchored regexes to prevent conflating .weight with .weight_scale / .weight_scale_2
+# End-anchored regexes to prevent conflating .weight with .weight_scale / .weight_scale_2 / .qscale_weight
 _ROUTED_2D_DOWN_PATTERNS = [
-    re.compile(r"layers\.(\d+)\.mixer\.experts\.(\d+)\.down_proj\.weight$"),
-    re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.down_proj\.weight$"),
-    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.w2\.(?:weight|qweight)$"),
-    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.down_proj\.(?:weight|qweight)$"),
-    re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.w2\.weight$"),
-    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.w2\.(?:weight|qweight)$"),
-    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.down_proj\.(?:weight|qweight)$"),
+    re.compile(r"layers\.(\d+)\.mixer\.experts\.(\d+)\.down_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.down_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.w2\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.down_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.w2\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.w2\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.down_proj\.(?:weight|qweight|weight_packed)$"),
 ]
 
 _ROUTED_2D_UP_PATTERNS = [
-    re.compile(r"layers\.(\d+)\.mixer\.experts\.(\d+)\.up_proj\.weight$"),
-    re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.up_proj\.weight$"),
-    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.w1\.(?:weight|qweight)$"),
-    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.up_proj\.(?:weight|qweight)$"),
-    re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.w1\.weight$"),
-    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.w1\.(?:weight|qweight)$"),
-    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.up_proj\.(?:weight|qweight)$"),
+    re.compile(r"layers\.(\d+)\.mixer\.experts\.(\d+)\.up_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.up_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.w1\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.up_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.w1\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.w1\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.up_proj\.(?:weight|qweight|weight_packed)$"),
 ]
 
 _ROUTED_2D_GATE_PATTERNS = [
-    re.compile(r"layers\.(\d+)\.mixer\.experts\.(\d+)\.gate_proj\.weight$"),
-    re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.gate_proj\.weight$"),
-    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.w3\.(?:weight|qweight)$"),
-    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.gate_proj\.(?:weight|qweight)$"),
-    re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.w3\.weight$"),
-    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.w3\.(?:weight|qweight)$"),
-    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.gate_proj\.(?:weight|qweight)$"),
+    re.compile(r"layers\.(\d+)\.mixer\.experts\.(\d+)\.gate_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.gate_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.w3\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.gate_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.w3\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.w3\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.gate_proj\.(?:weight|qweight|weight_packed)$"),
 ]
 
-_FUSED_3D_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:down_proj|w2)(?:\.weight)?$")
-_FUSED_3D_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:up_proj|w1)(?:\.weight)?$")
-_FUSED_3D_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:gate_proj|w3)(?:\.weight)?$")
+_FUSED_3D_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:down_proj|w2)(?:\.(?:weight|weight_packed))?$")
+_FUSED_3D_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:up_proj|w1)(?:\.(?:weight|weight_packed))?$")
+_FUSED_3D_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:gate_proj|w3)(?:\.(?:weight|weight_packed))?$")
 
-_SHARED_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mixer|mlp|ffn|block_sparse_moe)\.shared_experts?\.(?:down_proj|w2)\.weight$")
-_DENSE_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|feed_forward)\.(?:down_proj|w2)\.(?:weight|qweight)$")
-_DENSE_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|feed_forward)\.(?:up_proj|w1)\.(?:weight|qweight)$")
-_DENSE_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|feed_forward)\.(?:gate_proj|w3)\.(?:weight|qweight)$")
+_SHARED_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mixer|mlp|ffn|block_sparse_moe)\.shared_experts?\.(?:down_proj|w2)\.(?:weight|weight_packed)$")
+_DENSE_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|ffn\.ffn|feed_forward)\.(?:down_proj|w2)\.(?:weight|qweight|weight_packed)$")
+_DENSE_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|ffn\.ffn|feed_forward)\.(?:up_proj|w1)\.(?:weight|qweight|weight_packed)$")
+_DENSE_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|ffn\.ffn|feed_forward)\.(?:gate_proj|w3)\.(?:weight|qweight|weight_packed)$")
 
-# EXL3 / FITQ trellis layouts (e.g. model.layers.{L}.mlp.down_proj.trellis / .suh / .svh)
-_TRELLIS_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)(?:\.experts\.(\d+))?\.(?:down_proj|w2)\.trellis$")
+# EXL3 / FITQ trellis layouts (e.g. model.layers.{L}.mlp.down_proj.trellis, layers.{L}.experts.{E}.w2.trellis)
+_TRELLIS_DOWN_RE = re.compile(
+    r"layers\.(\d+)\.(?:(?:mlp|mixer|ffn|ffn\.ffn|block_sparse_moe|feed_forward)\.)?(?:experts\.(\d+)\.)?(?:down_proj|w2)\.trellis$"
+)
 _TRELLIS_ANY_RE = re.compile(r"layers\.(\d+)\.(?:.*?\.)?(?:trellis|svh|suh)$")
 
 
@@ -109,7 +111,33 @@ def _match_any(patterns: list[re.Pattern[str]], key: str) -> re.Match[str] | Non
 
 
 def _is_scale_key(key: str) -> bool:
-    return key.endswith((".weight_scale", ".weight_scale_2", ".scale", ".scale_weight", ".input_scale", ".qscale"))
+    return key.endswith(
+        (
+            ".weight_scale",
+            ".weight_scale_2",
+            ".weight_scale_inv",
+            ".weight_global_scale",
+            ".input_global_scale",
+            ".activation_scale",
+            "_activation_scale",
+            "_scale_inv",
+            ".qscale_weight",
+            ".scale",
+            ".scale_weight",
+            ".input_scale",
+            ".qscale",
+        )
+    )
+
+
+def _is_non_backbone_key(key: str) -> bool:
+    kl = key.lower()
+    return (
+        kl.startswith(("vision_tower.", "vision_encoder.", "visual.", "mtp_layers.", "multi_modal_projector."))
+        or ".vision_tower." in kl
+        or ".vision_encoder." in kl
+        or ".mtp_layers." in kl
+    )
 
 
 def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = None) -> ModelPlan:
@@ -138,6 +166,8 @@ def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = N
     has_fitq_hint = False
 
     for k in weight_map:
+        if _is_non_backbone_key(k):
+            continue
         if k.endswith(".trellis") or k.endswith(".suh") or k.endswith(".svh"):
             has_trellis = True
         if "fitq" in k.lower() or k.endswith(".trellis_scale"):
@@ -265,14 +295,17 @@ def _infer_family(model_type: str, sample_key: str) -> str:
 
 def find_scale_key(weight_map: dict[str, str], weight_key: str) -> str | None:
     """Find matching sibling scale tensor for a quantized weight key."""
-    if weight_key.endswith(".weight"):
-        stem = weight_key[: -len(".weight")]
-        for cand in (f"{stem}.weight_scale", f"{stem}.scale_weight", f"{stem}.scale"):
-            if cand in weight_map:
-                return cand
-    if weight_key.endswith(".qweight"):
-        stem = weight_key[: -len(".qweight")]
-        for cand in (f"{stem}.qscale", f"{stem}.scale", f"{stem}.weight_scale"):
-            if cand in weight_map:
-                return cand
+    for suffix in (".weight", ".weight_packed", ".qweight"):
+        if weight_key.endswith(suffix):
+            stem = weight_key[: -len(suffix)]
+            for cand in (
+                f"{stem}.weight_scale",
+                f"{stem}.weight_scale_inv",
+                f"{stem}.qscale_weight",
+                f"{stem}.scale_weight",
+                f"{stem}.qscale",
+                f"{stem}.scale",
+            ):
+                if cand in weight_map:
+                    return cand
     return None

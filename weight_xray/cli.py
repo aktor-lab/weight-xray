@@ -158,6 +158,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             rms_thresh=args.rms_thresh,
             max_gb=args.max_gb,
             workers=args.workers,
+            revision=args.revision,
         )
     except GatedRepoError as exc:
         status = "gated"
@@ -208,6 +209,12 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             "elapsed_sec": 0.0,
         }
 
+    if status == "ok" and int(rep.get("layers_scanned", 0)) == 0:
+        status = "no_layers_scanned"
+        error_msg = (
+            "No layers could be sampled within the byte budget or tensor layout. "
+            "Try increasing --max-gb or inspect the model's tensor naming."
+        )
     rep["status"] = status
     summary = _build_audit_summary(rep, status=status, error_msg=error_msg)
 
@@ -261,6 +268,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         rms_thresh=args.rms_thresh,
         max_gb=args.max_gb,
         workers=args.workers,
+        revision=args.revision,
     )
     print(format_terminal_report(rep))
     if args.json:
@@ -387,6 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_audit.add_argument("--rms-thresh", type=float, default=1e-4)
     sp_audit.add_argument("--max-gb", type=float, default=0.5)
     sp_audit.add_argument("--workers", type=int, default=8)
+    sp_audit.add_argument("--revision", default="main", help="HF repo branch/tag (e.g. EXL3 quant branches)")
     sp_audit.set_defaults(func=_cmd_audit)
 
     sp_doc = sub.add_parser("doctor", help="Check Python, optional Pillow/torch/safetensors, and HF_TOKEN presence")
@@ -399,6 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_scan.add_argument("--rms-thresh", type=float, default=1e-4)
     sp_scan.add_argument("--max-gb", type=float, default=2.0)
     sp_scan.add_argument("--workers", type=int, default=8)
+    sp_scan.add_argument("--revision", default="main", help="HF repo branch/tag")
     sp_scan.add_argument("--json", help="Write JSON report to path")
     sp_scan.add_argument("--html", help="Write Polar Studio Light HTML report to path")
     sp_scan.add_argument("--svg", help="Write Polar Studio Light SVG summary card to path")

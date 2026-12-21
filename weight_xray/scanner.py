@@ -398,9 +398,9 @@ def _scan_mode_budget(mode: str, is_remote: bool, n_layers: int) -> dict[str, in
     if mode == "quick":
         return {
             "layers": min(n_layers, 8 if is_remote else 12),
-            "p1_experts": 2 if is_remote else 4,
-            "p2_experts": 2 if is_remote else 4,
-            "paired": 2,
+            "p1_experts": 1 if is_remote else 4,
+            "p2_experts": 1 if is_remote else 4,
+            "paired": 1 if is_remote else 2,
         }
     if mode == "deep":
         return {
@@ -426,6 +426,7 @@ def scan_target(
     rms_thresh: float = 1e-4,
     max_gb: float = 2.0,
     workers: int = 8,
+    revision: str = "main",
     progress_cb: ProgressFn | None = None,
 ) -> dict[str, Any]:
     """
@@ -460,7 +461,7 @@ def scan_target(
     _emit(progress_cb, stage="index", message=f"Loading metadata index for {target_str}", pct=5)
 
     if is_remote:
-        client = HFRangeClient(target_str, cap_bytes=cap_bytes, workers=workers)
+        client = HFRangeClient(target_str, revision=revision, cap_bytes=cap_bytes, workers=workers)
         try:
             wm, cfg = client.fetch_index()
         except FileNotFoundError:
@@ -471,17 +472,19 @@ def scan_target(
                 raise
             groups = group_split_ggufs(gguf_files)
             # Prefer a single/first group (e.g. Q4_K_M or Q8_0 or smallest split group)
-            def _group_rank(g: list[str]) -> tuple[int, int, str]:
+            def _group_rank(g: list[str]) -> tuple[int, int, int, str]:
                 joined = " ".join(g).lower()
-                if "q4_k_m" in joined:
-                    return (0, len(g), joined)
-                if "q8_0" in joined:
-                    return (1, len(g), joined)
+                # Strongly deprioritize auxiliary mtp/mmproj/imatrix GGUF files
+                is_aux = 1 if any(tok in joined for tok in ("mmproj", "imatrix", "/mtp-", "mtp-")) else 0
+                if "q4_k_xl" in joined or "q4_k_m" in joined:
+                    return (is_aux, 0, len(g), joined)
+                if "q8_0" in joined or "q8_k" in joined:
+                    return (is_aux, 1, len(g), joined)
                 if "q4_k" in joined or "iq4" in joined:
-                    return (2, len(g), joined)
+                    return (is_aux, 2, len(g), joined)
                 if "bf16" in joined or "f16" in joined:
-                    return (3, len(g), joined)
-                return (4, len(g), joined)
+                    return (is_aux, 3, len(g), joined)
+                return (is_aux, 4, len(g), joined)
 
             groups.sort(key=_group_rank)
             chosen_group = groups[0]
@@ -573,25 +576,55 @@ def scan_target(
         hdrs: dict[str, tuple[int, dict[str, Any]]],
         default_out_axis: int = 0,
         fetch_scale: bool = True,
+        max_sample_bytes: int | None = None,
     ) -> dict[str, Any]:
-        raw, st_dtype, shape = fetch_raw_and_info(key, hdrs)
+        sh = wm[key]
+        _, meta = hdrs[sh]
+        info = meta[key]
+        st_dtype = info["dtype"]
+        shape = tuple(int(s) for s in info["shape"])
+        s0, s1 = info["data_offsets"]
+        total_b = s1 - s0
+
         eff_dt = st_dtype if dtype == "auto" else dtype.upper()
         if eff_dt == "MXFP4" or eff_dt == "NVFP4":
             eff_dt = st_dtype if st_dtype in ("U8", "I8") else "U8"
         elif eff_dt == "FP8":
             eff_dt = st_dtype if st_dtype in ("F8_E4M3", "F8_E5M2") else "F8_E4M3"
 
+        # Fast row-slice sampling when a single 2D matrix exceeds the per-tensor remote quick cap
+        row_sliced = False
+        sc_raw = sc_dt = sc_shape = None
+        if (
+            max_sample_bytes is not None
+            and len(shape) == 2
+            and total_b > max_sample_bytes
+            and shape[0] >= 16
+        ):
+            row_bytes = total_b // shape[0]
+            if row_bytes > 0:
+                n_rows = max(16, min(shape[0], max_sample_bytes // row_bytes))
+                raw, _, _ = fetch_slice_raw(key, hdrs, 0, n_rows * row_bytes)
+                shape = (n_rows, shape[1])
+                row_sliced = True
+            else:
+                raw, st_dtype, shape = fetch_raw_and_info(key, hdrs)
+        else:
+            raw, st_dtype, shape = fetch_raw_and_info(key, hdrs)
+
         eff_cols = shape[1] * 2 if eff_dt in ("U8", "I8") else shape[1]
         out_axis = _resolve_out_axis((shape[0], eff_cols), plan.hidden_size, default_axis=default_out_axis)
+        if row_sliced:
+            # Row-sliced sample preserves exact rows (use out_axis=0 to avoid false dead cols across partial rows)
+            out_axis = 0
 
-        sc_raw = sc_dt = sc_shape = None
-        if fetch_scale and eff_dt in ("U8", "I8"):
+        if fetch_scale and eff_dt in ("U8", "I8") and not row_sliced:
             skey = find_scale_key(wm, key)
             if skey:
                 s_hdrs = ensure_shard_headers([wm[skey]])
                 sc_raw, sc_dt, sc_shape = fetch_raw_and_info(skey, s_hdrs)
 
-        return analyze_tensor(
+        rec = analyze_tensor(
             raw,
             eff_dt,
             shape,
@@ -602,6 +635,9 @@ def scan_target(
             rms_thresh=rms_thresh,
             keep_masks=True,
         )
+        if row_sliced:
+            rec["row_sliced"] = True
+        return rec
 
     all_recs: list[dict[str, Any]] = []
     recs_by_layer: dict[int, dict[int, dict[str, Any]]] = {L: {} for L in target_layers}
@@ -609,6 +645,8 @@ def scan_target(
     escalated_layers: list[int] = []
     paired_checks: list[dict[str, Any]] = []
     layer_alive_widths: list[dict[str, Any]] = []
+
+    quick_remote_tensor_cap = (12 * 1024 * 1024) if (is_remote and mode == "quick") else None
 
     if plan.kind == "moe_2d":
         p1_plan: list[tuple[int, int, str]] = []
@@ -632,15 +670,19 @@ def scan_target(
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
             futs = {}
             for L, E, k in p1_plan:
+                res_sz = 0
                 if is_remote and client is not None:
                     sh = wm[k]
                     info = hdrs[sh][1][k]
                     sz = info["data_offsets"][1] - info["data_offsets"][0]
-                    if client.tracker.get() > 0 and not client.tracker.can_fit(sz):
+                    res_sz = min(sz, quick_remote_tensor_cap) if quick_remote_tensor_cap else sz
+                    if not client.tracker.reserve(res_sz, allow_first=True):
                         continue
-                futs[ex.submit(analyze_item_2d, k, hdrs, 0, True)] = (L, E)
+                futs[ex.submit(analyze_item_2d, k, hdrs, 0, True, quick_remote_tensor_cap)] = (L, E, res_sz)
             for fut in as_completed(futs):
-                L, E = futs[fut]
+                L, E, res_sz = futs[fut]
+                if is_remote and client is not None and res_sz:
+                    client.tracker.release(res_sz)
                 rec = fut.result()
                 recs_by_layer[L][E] = rec
                 done += 1
@@ -724,7 +766,10 @@ def scan_target(
             if pairs:
                 hdrs.update(ensure_shard_headers([wm[k] for _, _, k in pairs]))
                 with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-                    futs = {ex.submit(analyze_item_2d, k, hdrs, 1, True): (L, E) for L, E, k in pairs}
+                    futs = {
+                        ex.submit(analyze_item_2d, k, hdrs, 1, True, quick_remote_tensor_cap): (L, E)
+                        for L, E, k in pairs
+                    }
                     for fut in as_completed(futs):
                         L, E = futs[fut]
                         up_rec = fut.result()
@@ -852,15 +897,19 @@ def scan_target(
             for L in target_layers:
                 total_experts_by_layer[L] = 1
                 k = plan.dense_down[L]
+                res_sz = 0
                 if is_remote and client is not None:
                     info = hdrs[wm[k]][1][k]
                     sz = info["data_offsets"][1] - info["data_offsets"][0]
-                    if client.tracker.get() > 0 and not client.tracker.can_fit(sz):
+                    res_sz = min(sz, quick_remote_tensor_cap) if quick_remote_tensor_cap else sz
+                    if not client.tracker.reserve(res_sz, allow_first=True):
                         continue
-                futs[ex.submit(analyze_item_2d, k, hdrs, 0, True)] = L
+                futs[ex.submit(analyze_item_2d, k, hdrs, 0, True, quick_remote_tensor_cap)] = (L, res_sz)
             done = 0
             for fut in as_completed(futs):
-                L = futs[fut]
+                L, res_sz = futs[fut]
+                if is_remote and client is not None and res_sz:
+                    client.tracker.release(res_sz)
                 recs_by_layer[L][0] = fut.result()
                 done += 1
                 _emit(

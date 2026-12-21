@@ -84,6 +84,7 @@ class ByteTracker:
     def __init__(self, cap_bytes: int) -> None:
         self.cap = int(cap_bytes)
         self._bytes = 0
+        self._reserved = 0
         self._lock = threading.Lock()
 
     def add(self, n: int) -> int:
@@ -101,7 +102,23 @@ class ByteTracker:
 
     def can_fit(self, n: int) -> bool:
         with self._lock:
-            return (self._bytes + int(n)) <= self.cap
+            return (self._bytes + self._reserved + int(n)) <= self.cap
+
+    def reserve(self, n: int, allow_first: bool = False) -> bool:
+        """Atomically reserve n bytes before starting a parallel HTTP Range download."""
+        with self._lock:
+            n = int(n)
+            if allow_first and self._bytes == 0 and self._reserved == 0:
+                self._reserved += n
+                return True
+            if (self._bytes + self._reserved + n) <= self.cap:
+                self._reserved += n
+                return True
+            return False
+
+    def release(self, n: int) -> None:
+        with self._lock:
+            self._reserved = max(0, self._reserved - int(n))
 
 
 class HFRangeClient:
