@@ -1,6 +1,6 @@
 ![weight-xray](assets/social-preview.png)
 
-# weight-xray v0.3.2
+# weight-xray v0.4.0
 
 **Deterministic 7-scan forensic health suite, dead-weight scanner, and lossless pruner for open-weight LLMs without downloading full shards.** Every number with a receipt.
 
@@ -52,19 +52,26 @@ For `EXL3` and `FITQ`, dead neurons are **not measurable** from the quantized we
 # norm gammas, effective rank, MTP/vision aux modules, header-only VRAM & 128K card fit)
 weight-xray health <org/repo> --out ./health-out --mode quick --max-gb 0.5
 
-# Prune-before-quantize on a local BF16/F16/F32 checkpoint with format-alignment guards
-weight-xray prune ./model --out ./model-pruned --mode exact --layout ragged --target-format nvfp4 --align 16 --dry-run
-weight-xray prune ./model --out ./model-pruned --mode exact --layout ragged --target-format nvfp4 --align 16
+# Prune-before-quantize on a local BF16/F16/F32 checkpoint with streaming sharded output
+weight-xray prune ./model --out ./model-pruned --mode exact --layout uniform --max-shard-gb 5.0 --dry-run
+weight-xray prune ./model --out ./model-pruned --mode exact --layout uniform --max-shard-gb 5.0
 weight-xray verify ./model ./model-pruned --samples 32
+
+# Or use per-layer / ragged layouts when outlier experts block uniform trimming
+weight-xray prune ./model --out ./model-pruned-per-layer --mode exact --layout per-layer --align 128
+weight-xray prune ./model --out ./model-pruned-ragged --mode exact --layout ragged --target-format nvfp4 --align 16
 
 # Prune notes:
 # - --out must be a separate directory (not the source, inside it, or its parent).
-# - Uniform output writes a single HF-loadable shard + index + config and copies
-#   auxiliary files (tokenizer, generation config, custom code) unchanged.
-# - Ragged output uses packed tensors + weight_xray_ragged_manifest.json; it is a
-#   custom layout and is not directly loadable by stock Hugging Face Transformers.
-# - verify checks sampled MLP/MoE expert blocks on synthetic Gaussian and
-#   sparse-Laplace probes; it does not load the full LM or test end-to-end logits.
+# - Supports both separate gate_proj/up_proj/down_proj and fused gate_up_proj
+#   (dense [2*I, H], 2D routed experts, and 3D MoE [E, 2*I, H]).
+# - Streams layers sequentially into HF-sharded model-00001-of-000NN.safetensors
+#   files (controlled by --max-shard-gb, default 5.0) plus model.safetensors.index.json
+#   and SHA-256 weight_xray_prune_receipt.json without holding full models in RAM.
+# - --prune-shared is opt-in (default off); shared experts stay untouched unless enabled.
+# - verify checks checkpoint shard/index/config structure plus sampled MLP/MoE expert
+#   blocks on synthetic Gaussian and sparse-Laplace probes. Pass --full-logits (when
+#   optional torch + transformers are installed) for CPU end-to-end CausalLM logit parity.
 # - Packed MXFP4 (--allow-reblock) outputs are decoded with sibling scales during
 #   verify; FP8-quantized sources are refused because block scales would go stale.
 #   MXFP4 re-blocking is near-lossless (see Honest Catch 6), so ragged verify can
@@ -75,6 +82,19 @@ weight-xray ui --port 8765
 ```
 
 *(For local development from a clone: `git clone https://github.com/aktor-lab/weight-xray && cd weight-xray && pip install -e .`.)*
+
+---
+
+## Inference Engine Compatibility
+
+| Prune Layout | Engine Changes Needed? | Output Format & Compatibility |
+|---|---|---|
+| `--layout uniform` (default) | **None (0 changes)** | Computes `global_uniform_width = max(layer_uniform_widths)`, updates `config.json` (`intermediate_size` / `moe_intermediate_size`), streams standard HF shards (`model-00001-of-000NN.safetensors` + `model.safetensors.index.json`), and copies tokenizer/generation/custom files unchanged. Loads directly in stock Hugging Face Transformers, vLLM, SGLang, Basalt, TensorFold, Hyperflare, and GGUF converters. |
+| `--layout per-layer` | **Engine support required** | Keeps uniform tensors inside each layer (`u_w_L`), writes `weight_xray_per_layer_manifest.json` with per-layer widths so differing layer depths do not collapse to a single global width. Requires an inference engine that reads per-layer widths from the manifest. |
+| `--layout ragged` | **Engine support required** | Packs each MoE expert independently into neuron-major tensors (`experts_ragged.*`) with `weight_xray_ragged_manifest.json` (`offsets`, `widths`, `alive_indices`), preserving 97-99% of theoretical savings when outlier experts block uniform trimming. Requires an engine kernel that indexes experts via `offsets` and `widths`. |
+
+- **Source-weight requirement:** Scanning (`health`, `audit`, `scan`) works over HTTP Range with zero full shard downloads, while pruning (`prune`) requires local `BF16` / `F16` / `F32` source weights (packed `MXFP4` requires explicit `--allow-reblock`; `FP8` is refused so block scales never go stale).
+- **Fused `gate_up_proj`:** Dense (`[2*I, H]`), 2D routed MoE, and 3D MoE (`[E, 2*I, H]`, e.g. Qwen3.5 / Qwen4-35B-A3B / Llama-4 style) checkpoints are split, pruned symmetrically across `gate` and `up` halves, and re-concatenated cleanly.
 
 ---
 
@@ -143,8 +163,8 @@ Dogfooding with `Qwen4-35B-A3B` immediately caught two real JSON-reporting frict
 | `weight-xray health <target> --out <dir>` | 7-scan deterministic forensic health suite printing a terminal summary (`--quiet` for 1 line) and saving `health_summary.json` and `HEALTH_REPORT.md` |
 | `weight-xray audit <target> --out <dir>` | 1-command dead-neuron audit printing a terminal summary (`--quiet` for 1 line) and saving `summary.json`, `REPORT.md`, `report.html`, `dot_matrix.svg/.png` |
 | `weight-xray scan <target>` | Scan HF repo (HTTP Range), local `.safetensors`, `.gguf`, `EXL3`, or `FITQ` |
-| `weight-xray prune <dir> --out <out>` | Lossless/near-lossless compaction (`uniform`/`ragged`, `--target-format`, `--dry-run`); copies auxiliary files, refuses `--out` overlapping the source |
-| `weight-xray verify <orig> <pruned>` | Sampled MLP/MoE block parity check on synthetic Gaussian + sparse Laplace probes (not full-model logits) |
+| `weight-xray prune <dir> --out <out>` | Streaming multi-shard lossless/near-lossless compaction (`uniform`/`per-layer`/`ragged`, `--max-shard-gb`, `--prune-shared`, `--target-format`, `--dry-run`); supports fused `gate_up_proj`, copies auxiliary files, refuses `--out` overlapping the source |
+| `weight-xray verify <orig> <pruned>` | Structural shard/index/config check plus sampled MLP/MoE block parity on synthetic Gaussian + sparse Laplace probes (optional `--full-logits` for CPU CausalLM logits) |
 | `weight-xray report <scan.json>` | Render Polar Studio Light HTML report, SVG card, and 2D dot-matrix |
 | `weight-xray ui` | Launch localhost Web UI (`127.0.0.1:8765`, zero Node/npm) |
 

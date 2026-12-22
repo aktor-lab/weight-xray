@@ -48,12 +48,25 @@ _ROUTED_2D_GATE_PATTERNS = [
     re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.gate_proj\.(?:weight|qweight|weight_packed)$"),
 ]
 
+_ROUTED_2D_GATE_UP_PATTERNS = [
+    re.compile(r"layers\.(\d+)\.mixer\.experts\.(\d+)\.gate_up_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.gate_up_proj\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.block_sparse_moe\.experts\.(\d+)\.(?:gate_up_proj|w13)\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.(?:gate_up_proj|w13)\.(?:weight|qweight|weight_packed)$"),
+    re.compile(r"layers\.(\d+)\..*?experts\.(\d+)\.(?:gate_up_proj|w13)\.(?:weight|qweight|weight_packed)$"),
+]
+
 _FUSED_3D_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:down_proj|w2)(?:\.(?:weight|weight_packed))?$")
+_FUSED_3D_GATE_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:gate_up_proj|w13)(?:\.(?:weight|weight_packed))?$")
 _FUSED_3D_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:up_proj|w1)(?:\.(?:weight|weight_packed))?$")
 _FUSED_3D_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|block_sparse_moe|feed_forward)\.experts\.(?:gate_proj|w3)(?:\.(?:weight|weight_packed))?$")
 
-_SHARED_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mixer|mlp|ffn|block_sparse_moe)\.shared_experts?\.(?:down_proj|w2)\.(?:weight|weight_packed)$")
+_SHARED_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mixer|mlp|ffn|block_sparse_moe|feed_forward)\.shared_experts?\.(?:down_proj|w2)\.(?:weight|qweight|weight_packed)$")
+_SHARED_GATE_UP_RE = re.compile(r"layers\.(\d+)\.(?:mixer|mlp|ffn|block_sparse_moe|feed_forward)\.shared_experts?\.(?:gate_up_proj|w13)\.(?:weight|qweight|weight_packed)$")
+_SHARED_UP_RE = re.compile(r"layers\.(\d+)\.(?:mixer|mlp|ffn|block_sparse_moe|feed_forward)\.shared_experts?\.(?:up_proj|w1)\.(?:weight|qweight|weight_packed)$")
+_SHARED_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mixer|mlp|ffn|block_sparse_moe|feed_forward)\.shared_experts?\.(?:gate_proj|w3)\.(?:weight|qweight|weight_packed)$")
 _DENSE_DOWN_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|ffn\.ffn|feed_forward)\.(?:down_proj|w2)\.(?:weight|qweight|weight_packed)$")
+_DENSE_GATE_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|ffn\.ffn|feed_forward)\.(?:gate_up_proj|w13)\.(?:weight|qweight|weight_packed)$")
 _DENSE_UP_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|ffn\.ffn|feed_forward)\.(?:up_proj|w1)\.(?:weight|qweight|weight_packed)$")
 _DENSE_GATE_RE = re.compile(r"layers\.(\d+)\.(?:mlp|mixer|ffn|ffn\.ffn|feed_forward)\.(?:gate_proj|w3)\.(?:weight|qweight|weight_packed)$")
 
@@ -76,16 +89,22 @@ class ModelPlan:
     routed_down: dict[int, dict[int, str]] = field(default_factory=dict)
     routed_up: dict[tuple[int, int], str] = field(default_factory=dict)
     routed_gate: dict[tuple[int, int], str] = field(default_factory=dict)
+    routed_gate_up: dict[tuple[int, int], str] = field(default_factory=dict)
     # moe_3d: layer_id -> fused tensor key
     fused_down: dict[int, str] = field(default_factory=dict)
     fused_up: dict[int, str] = field(default_factory=dict)
     fused_gate: dict[int, str] = field(default_factory=dict)
+    fused_gate_up: dict[int, str] = field(default_factory=dict)
     # dense: layer_id -> key
     dense_down: dict[int, str] = field(default_factory=dict)
     dense_up: dict[int, str] = field(default_factory=dict)
     dense_gate: dict[int, str] = field(default_factory=dict)
+    dense_gate_up: dict[int, str] = field(default_factory=dict)
     # shared experts: layer_id -> key
     shared_down: dict[int, str] = field(default_factory=dict)
+    shared_up: dict[int, str] = field(default_factory=dict)
+    shared_gate: dict[int, str] = field(default_factory=dict)
+    shared_gate_up: dict[int, str] = field(default_factory=dict)
     # exl3 / fitq trellis: layer_id -> {expert_id_or_neg1: base_prefix}
     trellis_down: dict[int, dict[int, str]] = field(default_factory=dict)
 
@@ -152,15 +171,21 @@ def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = N
     routed_down: dict[int, dict[int, str]] = {}
     routed_up: dict[tuple[int, int], str] = {}
     routed_gate: dict[tuple[int, int], str] = {}
+    routed_gate_up: dict[tuple[int, int], str] = {}
 
     fused_down: dict[int, str] = {}
     fused_up: dict[int, str] = {}
     fused_gate: dict[int, str] = {}
+    fused_gate_up: dict[int, str] = {}
 
     dense_down: dict[int, str] = {}
     dense_up: dict[int, str] = {}
     dense_gate: dict[int, str] = {}
+    dense_gate_up: dict[int, str] = {}
     shared_down: dict[int, str] = {}
+    shared_up: dict[int, str] = {}
+    shared_gate: dict[int, str] = {}
+    shared_gate_up: dict[int, str] = {}
     trellis_down: dict[int, dict[int, str]] = {}
     has_trellis = False
     has_fitq_hint = False
@@ -188,6 +213,10 @@ def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = N
         if md:
             routed_down.setdefault(int(md.group(1)), {})[int(md.group(2))] = k
             continue
+        mgu = _match_any(_ROUTED_2D_GATE_UP_PATTERNS, k)
+        if mgu:
+            routed_gate_up[(int(mgu.group(1)), int(mgu.group(2)))] = k
+            continue
         mu = _match_any(_ROUTED_2D_UP_PATTERNS, k)
         if mu:
             routed_up[(int(mu.group(1)), int(mu.group(2)))] = k
@@ -201,11 +230,27 @@ def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = N
         if ms:
             shared_down[int(ms.group(1))] = k
             continue
+        msgu = _SHARED_GATE_UP_RE.search(k)
+        if msgu:
+            shared_gate_up[int(msgu.group(1))] = k
+            continue
+        msu = _SHARED_UP_RE.search(k)
+        if msu:
+            shared_up[int(msu.group(1))] = k
+            continue
+        msg = _SHARED_GATE_RE.search(k)
+        if msg:
+            shared_gate[int(msg.group(1))] = k
+            continue
 
         if "experts." in k:
             mfd = _FUSED_3D_DOWN_RE.search(k)
             if mfd:
                 fused_down[int(mfd.group(1))] = k
+                continue
+            mfgu = _FUSED_3D_GATE_UP_RE.search(k)
+            if mfgu:
+                fused_gate_up[int(mfgu.group(1))] = k
                 continue
             mfu = _FUSED_3D_UP_RE.search(k)
             if mfu:
@@ -220,6 +265,10 @@ def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = N
         mdd = _DENSE_DOWN_RE.search(k)
         if mdd:
             dense_down[int(mdd.group(1))] = k
+            continue
+        mdgu = _DENSE_GATE_UP_RE.search(k)
+        if mdgu:
+            dense_gate_up[int(mdgu.group(1))] = k
             continue
         mdu = _DENSE_UP_RE.search(k)
         if mdu:
@@ -268,13 +317,19 @@ def detect_model_plan(weight_map: dict[str, str], cfg: dict[str, Any] | None = N
         routed_down=routed_down,
         routed_up=routed_up,
         routed_gate=routed_gate,
+        routed_gate_up=routed_gate_up,
         fused_down=fused_down,
         fused_up=fused_up,
         fused_gate=fused_gate,
+        fused_gate_up=fused_gate_up,
         dense_down=dense_down,
         dense_up=dense_up,
         dense_gate=dense_gate,
+        dense_gate_up=dense_gate_up,
         shared_down=shared_down,
+        shared_up=shared_up,
+        shared_gate=shared_gate,
+        shared_gate_up=shared_gate_up,
         trellis_down=trellis_down,
     )
 
@@ -308,4 +363,12 @@ def find_scale_key(weight_map: dict[str, str], weight_key: str) -> str | None:
             ):
                 if cand in weight_map:
                     return cand
+    for cand in (
+        f"{weight_key}_scale",
+        f"{weight_key}_scale_inv",
+        f"{weight_key}.weight_scale",
+        f"{weight_key}.scale",
+    ):
+        if cand in weight_map:
+            return cand
     return None

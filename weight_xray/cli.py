@@ -541,22 +541,30 @@ def _cmd_prune(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         skip_paired_check=args.skip_paired_check,
         target_format=args.target_format,
+        max_shard_gb=args.max_shard_gb,
+        prune_shared=args.prune_shared,
         report_path=args.report,
     )
     tag = "DRY-RUN" if receipt["dry_run"] else "WRITTEN"
     print(
         f"weight-xray prune [{tag}] layout={receipt['layout']} align={receipt['align']} "
-        f"mode={receipt['mode']} target_format={receipt['format_alignment']['target_format']}"
+        f"mode={receipt['mode']} target_format={receipt['format_alignment']['target_format']} "
+        f"global_uniform_width={receipt['global_uniform_width']}"
     )
-    print(f"  Uniform saved: {receipt['uniform_saved_gib']:.6f} GiB")
-    print(f"  Ragged saved:  {receipt['ragged_saved_gib']:.6f} GiB (gap: {receipt['uniform_vs_ragged_gap_pct']:.2f}%)")
+    print(f"  Uniform saved:   {receipt['uniform_saved_gib']:.6f} GiB")
+    print(f"  Per-layer saved: {receipt['per_layer_saved_gib']:.6f} GiB")
+    print(f"  Ragged saved:    {receipt['ragged_saved_gib']:.6f} GiB (gap: {receipt['uniform_vs_ragged_gap_pct']:.2f}%)")
     for l in receipt["layers"]:
         print(
             f"  L{int(l['layer']):02d}: orig={l['orig_width']} alive={l['alive_min']}-{l['alive_max']} "
-            f"uniform={l['uniform_width']} ragged_mean={l['ragged_mean_width']}"
+            f"uniform={l['uniform_width']} global_uniform={l['global_uniform_width']} "
+            f"ragged_mean={l['ragged_mean_width']}"
         )
     if not receipt["dry_run"]:
-        print(f"  Output dir:    {receipt['out_dir']} ({len(receipt['files_written'])} files)")
+        print(
+            f"  Output dir:      {receipt['out_dir']} "
+            f"({receipt['shard_count']} shards, {len(receipt['files_written'])} files)"
+        )
     return 0
 
 
@@ -567,13 +575,22 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         samples=args.samples,
         seed=args.seed,
         json_path=args.json,
+        full_logits=args.full_logits,
     )
     status = "PASS" if res["passed"] else "FAIL"
-    print(f"weight-xray verify [{status}] layout={res['layout']} samples={res['samples_checked']}")
+    sc = res.get("structure_check") or {}
+    sc_tag = "PASS" if sc.get("passed") else "FAIL"
+    print(
+        f"weight-xray verify [{status}] layout={res['layout']} samples={res['samples_checked']} "
+        f"structure={sc_tag} ({sc.get('shards_checked', 0)} shards, {sc.get('tensors_indexed', 0)} tensors)"
+    )
     print(
         f"  max_abs_err={res['max_abs_err']:.3e}  rel_l2={res['max_rel_l2']:.3e}  "
         f"min_cos={res['min_cosine_sim']:.9f}  max_kl_proxy={res['max_abs_kl_proxy']:.3e}"
     )
+    if sc.get("errors"):
+        for err in sc["errors"][:5]:
+            print(f"  structure_error: {err}")
     return 0 if res["passed"] else 1
 
 
@@ -670,8 +687,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp_prune.add_argument("--out", required=True, help="Output directory for pruned checkpoint")
     sp_prune.add_argument("--mode", choices=("exact", "near-zero"), default="exact")
     sp_prune.add_argument("--rms-thresh", type=float, default=1e-4)
-    sp_prune.add_argument("--layout", choices=("uniform", "ragged"), default="uniform")
+    sp_prune.add_argument("--layout", choices=("uniform", "per-layer", "ragged"), default="uniform")
     sp_prune.add_argument("--align", type=int, default=128)
+    sp_prune.add_argument(
+        "--max-shard-gb",
+        type=float,
+        default=5.0,
+        help="Maximum safetensors shard size in GiB for streaming multi-shard output (default: 5.0)",
+    )
+    sp_prune.add_argument(
+        "--prune-shared",
+        action="store_true",
+        help="Opt-in: also prune dead neurons in MoE shared_expert layers",
+    )
     sp_prune.add_argument(
         "--target-format",
         choices=("auto", *sorted(FORMAT_ALIGNMENT_SPECS.keys())),
@@ -684,11 +712,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_prune.add_argument("--report", help="Write prune receipt JSON to path")
     sp_prune.set_defaults(func=_cmd_prune)
 
-    sp_verify = sub.add_parser("verify", help="Verify numerical parity between original and pruned models")
+    sp_verify = sub.add_parser("verify", help="Verify numerical parity and structure between original and pruned models")
     sp_verify.add_argument("orig_dir", help="Original model directory")
     sp_verify.add_argument("pruned_dir", help="Pruned model directory")
     sp_verify.add_argument("--samples", type=int, default=32)
     sp_verify.add_argument("--seed", type=int, default=0)
+    sp_verify.add_argument(
+        "--full-logits",
+        action="store_true",
+        help="Optional: compare full CausalLM logits on CPU (requires torch and transformers)",
+    )
     sp_verify.add_argument("--json", help="Write verification JSON to path")
     sp_verify.set_defaults(func=_cmd_verify)
 

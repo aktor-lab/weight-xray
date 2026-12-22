@@ -3,7 +3,7 @@ name: weight-xray
 description: Deterministic 7-scan forensic health suite, dead-weight scanner, format-aware lossless pruner, and parity verifier for open-weight LLMs (CPU-only, zero full shard downloads). Use when auditing or health-checking safetensors, GGUF, EXL3, or FITQ models in 1-2 tool calls.
 ---
 
-# weight-xray v0.3
+# weight-xray v0.4.0
 
 Equal co-authors: Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), Aktor Lab.
 
@@ -54,10 +54,17 @@ Always prune source `BF16` / `F16` / `F32` weights BEFORE quantizing, and pass `
 
 Dry-run first, then prune and verify:
 ```bash
-weight-xray prune <local_model_dir> --out <pruned_dir> --mode exact --layout ragged --target-format nvfp4 --align 16 --dry-run
-weight-xray prune <local_model_dir> --out <pruned_dir> --mode exact --layout ragged --target-format nvfp4 --align 16
+weight-xray prune <local_model_dir> --out <pruned_dir> --mode exact --layout uniform --max-shard-gb 5.0 --dry-run
+weight-xray prune <local_model_dir> --out <pruned_dir> --mode exact --layout uniform --max-shard-gb 5.0
 weight-xray verify <local_model_dir> <pruned_dir> --samples 32 --json verify.json
 ```
+
+## Inference Engine Compatibility
+
+- **`--layout uniform` (default):** Zero inference engine changes needed. Computes `global_uniform_width = max(layer_uniform_widths)`, updates `config.json`, streams standard HF shards (`model-00001-of-000NN.safetensors` + `model.safetensors.index.json`), and loads directly in stock Transformers, vLLM, SGLang, Basalt, TensorFold, Hyperflare, and GGUF converters.
+- **`--layout per-layer` and `--layout ragged`:** Require engine support to read `weight_xray_per_layer_manifest.json` (`widths`) or `weight_xray_ragged_manifest.json` (`offsets`/`widths`) so MoE savings are preserved when outlier experts or layers block uniform trimming.
+- **Source-weight requirement:** Scanning (`health`/`audit`/`scan`) runs over HTTP Range with zero full shard downloads; pruning (`prune`) requires local `BF16` / `F16` / `F32` source weights.
+- **Fused `gate_up_proj` & shared experts:** Fused `gate_up_proj` (`[2*I, H]` and `[E, 2*I, H]`) is detected and pruned symmetrically. `--prune-shared` is opt-in (default off); when enabled with `--layout uniform`, `config.json` is only written when shared width can be represented consistently.
 
 ## Hard Rules
 
@@ -65,7 +72,7 @@ weight-xray verify <local_model_dir> <pruned_dir> --samples 32 --json verify.jso
 - Never guess tensor names; let `weight-xray health` and `weight-xray audit` auto-detect Dense, MoE 2D, MoE 3D, GGUF (single/split + `mmproj`), EXL3, and FITQ.
 - Always check both `+0.0` and `-0.0` magnitude bits (never `== 0x00`), and remember UE8M0 `0x80` is alive (`2.0`), not zero.
 - Do not confuse 4-bit quantization zero nibbles with dead neuron columns.
-- Always verify pruned checkpoints with `weight-xray verify` (`min_cosine_sim >= 0.999999`, `max_rel_l2 <= 1e-5` for exact BF16/F16/F32 pruning). This is a sampled MLP/MoE block parity check on synthetic probes, not end-to-end full-model logits. Packed MXFP4 `--allow-reblock` is near-lossless (see README Honest Catch 6), so ragged verify may exceed the strict exact gate and report the measured error. FP8-quantized sources are refused by `prune` because sibling block scales would go stale.
+- Always verify pruned checkpoints with `weight-xray verify` (`min_cosine_sim >= 0.999999`, `max_rel_l2 <= 1e-5` for exact BF16/F16/F32 pruning). `verify` runs `verify_checkpoint_structure` (shard/index/config consistency) plus sampled MLP/MoE block parity on synthetic probes; pass `--full-logits` (only when optional `torch` + `transformers` are installed) for CPU CausalLM logit parity. Packed MXFP4 `--allow-reblock` is near-lossless (see README Honest Catch 6), so ragged verify may exceed the strict exact gate and report the measured error. FP8-quantized sources are refused by `prune` because sibling block scales would go stale.
 - GGUF dead-neuron percentages are sampled complete-row column estimates; quant-block zeros appear separately under `zero_quant_blocks` and are not dead neurons.
-- `prune --out` must be a separate directory (never the source, inside it, or its parent). Uniform output copies tokenizer/generation/custom auxiliary files; ragged output uses a custom manifest and is not stock-Transformers loadable.
+- `prune --out` must be a separate directory (never the source, inside it, or its parent). Uniform output copies tokenizer/generation/custom auxiliary files and loads directly in stock inference engines; `per-layer` and `ragged` outputs emit manifests and require engine support.
 - `--max-gb` is a strict network budget including metadata/headers; `health` records `status: "budget_exceeded"` cleanly if metadata alone exceeds it.

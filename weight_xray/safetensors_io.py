@@ -8,7 +8,10 @@ using seek/read (or memmap slices) so 100+ GB models stay lightweight.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import os
 import struct
 from pathlib import Path
 from typing import Any
@@ -228,6 +231,60 @@ def load_local_safetensors_index(target: str | Path) -> tuple[Path, dict[str, st
     return p, wm, cfg
 
 
+def _write_safetensors_entries(
+    path: str | Path,
+    entries: dict[str, tuple[np.ndarray | bytes, str, tuple[int, ...]]],
+    metadata: dict[str, str] | None = None,
+) -> tuple[int, int, str]:
+    """
+    Write prepared tensor entries to a .safetensors file while streaming bytes
+    directly to disk and computing SHA-256 on the fly.
+
+    Returns (file_bytes, payload_bytes, sha256_hex).
+    """
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+
+    ordered = sorted(entries.keys())
+    offset = 0
+    for name in ordered:
+        data, st_dtype, shape = entries[name]
+        nbytes = len(data) if isinstance(data, (bytes, bytearray, memoryview)) else int(data.nbytes)
+        header[name] = {
+            "dtype": st_dtype,
+            "shape": [int(s) for s in shape],
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(hdr_bytes) % 8)) % 8
+    if pad:
+        hdr_bytes += b" " * pad
+    hdr_len_bytes = struct.pack("<Q", len(hdr_bytes))
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    hasher = hashlib.sha256()
+    with open(out_path, "wb") as f:
+        f.write(hdr_len_bytes)
+        hasher.update(hdr_len_bytes)
+        f.write(hdr_bytes)
+        hasher.update(hdr_bytes)
+        for name in ordered:
+            data, _, _ = entries[name]
+            if isinstance(data, (bytes, bytearray, memoryview)):
+                mv = memoryview(data).cast("B")
+            else:
+                mv = memoryview(data.reshape(-1)).cast("B")
+            f.write(mv)
+            hasher.update(mv)
+
+    file_bytes = 8 + len(hdr_bytes) + offset
+    return file_bytes, offset, hasher.hexdigest()
+
+
 def write_safetensors_file(
     path: str | Path,
     tensors: dict[str, tuple[np.ndarray, str]],
@@ -241,12 +298,7 @@ def write_safetensors_file(
     For F8_E4M3 / F8_E5M2, pass a uint8 numpy array with the FP8 dtype string.
     Returns total bytes written.
     """
-    header: dict[str, Any] = {}
-    if metadata:
-        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
-
-    offset = 0
-    payloads: list[bytes] = []
+    entries: dict[str, tuple[np.ndarray | bytes, str, tuple[int, ...]]] = {}
     for name in sorted(tensors.keys()):
         arr, st_dtype = tensors[name]
         if st_dtype not in _SAFETENSORS_TO_NP:
@@ -256,30 +308,183 @@ def write_safetensors_file(
             arr = np.ascontiguousarray(arr.astype(expected_np, copy=False))
         else:
             arr = np.ascontiguousarray(arr)
-        raw = arr.tobytes()
+        entries[name] = (arr, st_dtype, tuple(int(s) for s in arr.shape))
+    file_bytes, _, _ = _write_safetensors_entries(path, entries, metadata=metadata)
+    return file_bytes
+
+
+class StreamingShardWriter:
+    """
+    Bounded-RAM streaming writer for sharded Hugging Face .safetensors checkpoints.
+
+    Buffers tensors up to max_shard_gb, flushes each shard to disk and drops
+    pending arrays immediately, then atomically renames shards to
+    model-00001-of-000NN.safetensors and writes model.safetensors.index.json.
+    """
+
+    def __init__(
+        self,
+        out_dir: str | Path,
+        max_shard_gb: float = 5.0,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        if not isinstance(max_shard_gb, (int, float)) or not math.isfinite(max_shard_gb) or max_shard_gb <= 0:
+            raise ValueError(f"--max-shard-gb must be a finite number > 0, got {max_shard_gb!r}")
+        self.out_dir = Path(out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.max_shard_gb = float(max_shard_gb)
+        self.max_shard_bytes = max(1, int(self.max_shard_gb * (1024 ** 3)))
+        self.metadata = dict(metadata) if metadata else None
+        self._pending: dict[str, tuple[np.ndarray | bytes, str, tuple[int, ...]]] = {}
+        self._pending_bytes = 0
+        self._seen_keys: set[str] = set()
+        self._tmp_shards: list[dict[str, Any]] = []
+        self._finalized = False
+
+    def __enter__(self) -> "StreamingShardWriter":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None and not self._finalized:
+            self.cleanup()
+
+    def add(self, name: str, arr: np.ndarray, st_dtype: str) -> None:
+        """Queue a NumPy tensor for the current shard, flushing if needed."""
+        if self._finalized:
+            raise RuntimeError("StreamingShardWriter has already been finalized")
+        if name in self._seen_keys:
+            raise ValueError(f"Duplicate tensor key in shard stream: {name!r}")
+        if st_dtype not in _SAFETENSORS_TO_NP:
+            raise ValueError(f"Unsupported safetensors write dtype: {st_dtype}")
+        expected_np = _SAFETENSORS_TO_NP[st_dtype]
+        if arr.dtype != expected_np:
+            arr = np.ascontiguousarray(arr.astype(expected_np, copy=False))
+        else:
+            arr = np.ascontiguousarray(arr)
+        nbytes = int(arr.nbytes)
+        if self._pending and (self._pending_bytes + nbytes) > self.max_shard_bytes:
+            self._flush_shard()
+        self._pending[name] = (arr, st_dtype, tuple(int(s) for s in arr.shape))
+        self._pending_bytes += nbytes
+        self._seen_keys.add(name)
+        if self._pending_bytes >= self.max_shard_bytes:
+            self._flush_shard()
+
+    def add_raw(self, name: str, raw: bytes, st_dtype: str, shape: tuple[int, ...]) -> None:
+        """Queue a raw byte payload verbatim without NumPy conversion."""
+        if self._finalized:
+            raise RuntimeError("StreamingShardWriter has already been finalized")
+        if name in self._seen_keys:
+            raise ValueError(f"Duplicate tensor key in shard stream: {name!r}")
         nbytes = len(raw)
-        header[name] = {
-            "dtype": st_dtype,
-            "shape": [int(s) for s in arr.shape],
-            "data_offsets": [offset, offset + nbytes],
+        if self._pending and (self._pending_bytes + nbytes) > self.max_shard_bytes:
+            self._flush_shard()
+        self._pending[name] = (raw, st_dtype, tuple(int(s) for s in shape))
+        self._pending_bytes += nbytes
+        self._seen_keys.add(name)
+        if self._pending_bytes >= self.max_shard_bytes:
+            self._flush_shard()
+
+    def _flush_shard(self) -> None:
+        if not self._pending:
+            return
+        idx = len(self._tmp_shards) + 1
+        tmp_path = self.out_dir / f".model-shard-{idx:05d}.safetensors.tmp"
+        keys = sorted(self._pending.keys())
+        file_bytes, payload_bytes, sha256_hex = _write_safetensors_entries(
+            tmp_path,
+            self._pending,
+            metadata=self.metadata,
+        )
+        self._tmp_shards.append(
+            {
+                "tmp_path": tmp_path,
+                "keys": keys,
+                "file_bytes": file_bytes,
+                "payload_bytes": payload_bytes,
+                "sha256": sha256_hex,
+            }
+        )
+        self._pending.clear()
+        self._pending_bytes = 0
+
+    def finalize(self) -> dict[str, Any]:
+        """Flush final shard, rename shards to HF naming, and write index JSON."""
+        if self._finalized:
+            raise RuntimeError("StreamingShardWriter has already been finalized")
+        if self._pending:
+            self._flush_shard()
+        if not self._tmp_shards:
+            tmp_path = self.out_dir / ".model-shard-00001.safetensors.tmp"
+            file_bytes, payload_bytes, sha256_hex = _write_safetensors_entries(
+                tmp_path, {}, metadata=self.metadata
+            )
+            self._tmp_shards.append(
+                {
+                    "tmp_path": tmp_path,
+                    "keys": [],
+                    "file_bytes": file_bytes,
+                    "payload_bytes": payload_bytes,
+                    "sha256": sha256_hex,
+                }
+            )
+
+        total_shards = len(self._tmp_shards)
+        weight_map: dict[str, str] = {}
+        shard_files: list[dict[str, Any]] = []
+        total_tensor_bytes = 0
+
+        for i, rec in enumerate(self._tmp_shards, start=1):
+            shard_name = f"model-{i:05d}-of-{total_shards:05d}.safetensors"
+            final_path = self.out_dir / shard_name
+            os.replace(rec["tmp_path"], final_path)
+            for k in rec["keys"]:
+                weight_map[k] = shard_name
+            total_tensor_bytes += int(rec["payload_bytes"])
+            shard_files.append(
+                {
+                    "path": shard_name,
+                    "bytes": int(rec["file_bytes"]),
+                    "sha256": str(rec["sha256"]),
+                }
+            )
+
+        sorted_weight_map = {k: weight_map[k] for k in sorted(weight_map)}
+        index_data = {
+            "metadata": {"total_size": total_tensor_bytes},
+            "weight_map": sorted_weight_map,
         }
-        payloads.append(raw)
-        offset += nbytes
+        idx_path = self.out_dir / "model.safetensors.index.json"
+        idx_bytes_raw = (json.dumps(index_data, indent=2) + "\n").encode("utf-8")
+        idx_path.write_bytes(idx_bytes_raw)
+        idx_sha256 = hashlib.sha256(idx_bytes_raw).hexdigest()
 
-    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    # Pad header to 8-byte alignment with spaces per safetensors best practice
-    pad = (8 - (len(hdr_bytes) % 8)) % 8
-    if pad:
-        hdr_bytes += b" " * pad
+        self._finalized = True
+        self._tmp_shards.clear()
+        return {
+            "shard_count": total_shards,
+            "shards": shard_files,
+            "weight_map": sorted_weight_map,
+            "total_size": total_tensor_bytes,
+            "index_file": {
+                "path": "model.safetensors.index.json",
+                "bytes": len(idx_bytes_raw),
+                "sha256": idx_sha256,
+            },
+        }
 
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(struct.pack("<Q", len(hdr_bytes)))
-        f.write(hdr_bytes)
-        for raw in payloads:
-            f.write(raw)
-    return 8 + len(hdr_bytes) + offset
+    def cleanup(self) -> None:
+        """Remove any temporary shard files after an aborted stream."""
+        self._pending.clear()
+        self._pending_bytes = 0
+        for rec in self._tmp_shards:
+            p = Path(rec["tmp_path"])
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        self._tmp_shards.clear()
 
 
 # =====================================================================
