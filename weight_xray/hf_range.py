@@ -146,6 +146,7 @@ class HFRangeClient:
         self._hdr_cache: dict[str, tuple[int, dict[str, Any]]] = {}
         self._hdr_lock = threading.Lock()
         self._file_list_cache: list[str] | None = None
+        self._file_sizes_cache: list[tuple[str, int]] | None = None
 
     def url(self, filename: str) -> str:
         return f"https://huggingface.co/{self.repo_id}/resolve/{self.revision}/{filename}"
@@ -257,25 +258,37 @@ class HFRangeClient:
         assert last_exc is not None
         raise last_exc
 
-    def list_repo_files(self, recursive: bool = False) -> list[str]:
-        """List repository files via Hugging Face API without downloading weights."""
-        if self._file_list_cache is not None and not recursive:
-            return list(self._file_list_cache)
+    def list_repo_files_with_sizes(self, recursive: bool = False) -> list[tuple[str, int]]:
+        """List repository files and exact byte sizes via HF API without downloading weights."""
+        if self._file_sizes_cache is not None and not recursive:
+            return list(self._file_sizes_cache)
         q = "?recursive=true" if recursive else ""
         api_url = f"https://huggingface.co/api/models/{self.repo_id}/tree/{self.revision}{q}"
         try:
             raw = self.http_get(api_url)
             items = json.loads(raw.decode("utf-8"))
-            files = [str(it["path"]) for it in items if isinstance(it, dict) and it.get("type") == "file" and "path" in it]
+            pairs: list[tuple[str, int]] = []
+            for it in items:
+                if isinstance(it, dict) and it.get("type") == "file" and "path" in it:
+                    sz = int(it.get("size") or (it.get("lfs") or {}).get("size") or 0)
+                    pairs.append((str(it["path"]), sz))
             if not recursive:
-                self._file_list_cache = list(files)
-            return files
+                self._file_sizes_cache = list(pairs)
+                self._file_list_cache = [p for p, _ in pairs]
+            return pairs
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 raise GatedRepoError(self.repo_id, exc.code) from exc
             if exc.code == 404:
                 raise RepoNotFoundError(self.repo_id) from exc
             raise
+
+    def list_repo_files(self, recursive: bool = False) -> list[str]:
+        """List repository files via Hugging Face API without downloading weights."""
+        if self._file_list_cache is not None and not recursive:
+            return list(self._file_list_cache)
+        pairs = self.list_repo_files_with_sizes(recursive=recursive)
+        return [p for p, _ in pairs]
 
     def fetch_json_optional(self, filename: str) -> dict[str, Any] | None:
         try:

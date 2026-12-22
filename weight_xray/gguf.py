@@ -628,6 +628,130 @@ def _pack_block_stats(
     }
 
 
+def decode_gguf_to_f32(raw: bytes, ggml_type: str) -> tuple[np.ndarray, dict[str, int]] | None:
+    """
+    Decode raw GGUF tensor block bytes into a flat float32 numpy array plus
+    block-level corruption telemetry (nonfinite scales, zero scales, total blocks).
+    Returns None if ggml_type is not in DECODABLE_GGUF_TYPES.
+    """
+    if ggml_type not in DECODABLE_GGUF_TYPES:
+        return None
+    if ggml_type == "F32":
+        n = (len(raw) // 4) * 4
+        f = np.frombuffer(raw[:n], dtype=np.float32).copy()
+        return f, {"total_blocks": int(f.size // 32), "zero_scale_blocks": 0, "nonfinite_scale_blocks": 0}
+    if ggml_type == "F16":
+        n = (len(raw) // 2) * 2
+        f = np.frombuffer(raw[:n], dtype=np.float16).astype(np.float32)
+        return f, {"total_blocks": int(f.size // 32), "zero_scale_blocks": 0, "nonfinite_scale_blocks": 0}
+    if ggml_type == "BF16":
+        n = (len(raw) // 2) * 2
+        f = bf16_u16_to_f32(np.frombuffer(raw[:n], dtype=np.uint16))
+        return f, {"total_blocks": int(f.size // 32), "zero_scale_blocks": 0, "nonfinite_scale_blocks": 0}
+
+    elems_per_blk, bytes_per_blk = GGML_BLOCK_INFO[ggml_type]
+    n_blk = len(raw) // bytes_per_blk
+    if n_blk == 0:
+        return np.empty((0,), dtype=np.float32), {"total_blocks": 0, "zero_scale_blocks": 0, "nonfinite_scale_blocks": 0}
+
+    buf = np.frombuffer(raw[: n_blk * bytes_per_blk], dtype=np.uint8).reshape(n_blk, bytes_per_blk)
+
+    if ggml_type == "Q8_0":
+        d = buf[:, :2].copy().view(np.float16).reshape(n_blk).astype(np.float32)
+        qs = buf[:, 2:].view(np.int8).astype(np.float32)
+        nf = int(np.count_nonzero(~np.isfinite(d)))
+        zs = int(np.count_nonzero(d == 0.0))
+        vals = (qs * d[:, None]).reshape(-1)
+        return vals, {"total_blocks": n_blk, "zero_scale_blocks": zs, "nonfinite_scale_blocks": nf}
+
+    if ggml_type == "Q4_K":
+        d = buf[:, 0:2].copy().view(np.float16).reshape(n_blk).astype(np.float32)
+        dmin = buf[:, 2:4].copy().view(np.float16).reshape(n_blk).astype(np.float32)
+        scales = buf[:, 4:16]
+        qs = buf[:, 16:144]
+        nf = int(np.count_nonzero(~np.isfinite(d) | ~np.isfinite(dmin)))
+        zs = int(np.count_nonzero((d == 0.0) & (dmin == 0.0)))
+        vals = np.empty((n_blk, 256), dtype=np.float32)
+        for j in range(4):
+            sc1, m1 = _decode_scale_min_k4(scales, 2 * j)
+            sc2, m2 = _decode_scale_min_k4(scales, 2 * j + 1)
+            q_chunk = qs[:, j * 32 : (j + 1) * 32]
+            lo = (q_chunk & 0x0F).astype(np.float32)
+            hi = (q_chunk >> 4).astype(np.float32)
+            vals[:, j * 64 : j * 64 + 32] = (d * sc1)[:, None] * lo - (dmin * m1)[:, None]
+            vals[:, j * 64 + 32 : (j + 1) * 64] = (d * sc2)[:, None] * hi - (dmin * m2)[:, None]
+        return vals.reshape(-1), {"total_blocks": n_blk, "zero_scale_blocks": zs, "nonfinite_scale_blocks": nf}
+
+    if ggml_type == "Q6_K":
+        ql = buf[:, 0:128]
+        qh = buf[:, 128:192]
+        sc = buf[:, 192:208].view(np.int8).astype(np.float32)
+        d = buf[:, 208:210].copy().view(np.float16).reshape(n_blk).astype(np.float32)
+        nf = int(np.count_nonzero(~np.isfinite(d)))
+        zs = int(np.count_nonzero(d == 0.0))
+        vals = np.empty((n_blk, 256), dtype=np.float32)
+        for h_idx in range(2):
+            ql_h = ql[:, h_idx * 64 : (h_idx + 1) * 64]
+            qh_h = qh[:, h_idx * 32 : (h_idx + 1) * 32]
+            sc_h = sc[:, h_idx * 8 : (h_idx + 1) * 8]
+            q1 = ((ql_h[:, 0:32] & 0x0F) | (((qh_h >> 0) & 3) << 4)).astype(np.int16) - 32
+            q2 = ((ql_h[:, 32:64] & 0x0F) | (((qh_h >> 2) & 3) << 4)).astype(np.int16) - 32
+            q3 = ((ql_h[:, 0:32] >> 4) | (((qh_h >> 4) & 3) << 4)).astype(np.int16) - 32
+            q4 = ((ql_h[:, 32:64] >> 4) | (((qh_h >> 6) & 3) << 4)).astype(np.int16) - 32
+            base = h_idx * 128
+            vals[:, base + 0 : base + 16] = (d * sc_h[:, 0])[:, None] * q1[:, :16]
+            vals[:, base + 16 : base + 32] = (d * sc_h[:, 1])[:, None] * q1[:, 16:]
+            vals[:, base + 32 : base + 48] = (d * sc_h[:, 2])[:, None] * q2[:, :16]
+            vals[:, base + 48 : base + 64] = (d * sc_h[:, 3])[:, None] * q2[:, 16:]
+            vals[:, base + 64 : base + 80] = (d * sc_h[:, 4])[:, None] * q3[:, :16]
+            vals[:, base + 80 : base + 96] = (d * sc_h[:, 5])[:, None] * q3[:, 16:]
+            vals[:, base + 96 : base + 112] = (d * sc_h[:, 6])[:, None] * q4[:, :16]
+            vals[:, base + 112 : base + 128] = (d * sc_h[:, 7])[:, None] * q4[:, 16:]
+        return vals.reshape(-1), {"total_blocks": n_blk, "zero_scale_blocks": zs, "nonfinite_scale_blocks": nf}
+
+    if ggml_type == "IQ4_NL":
+        d = buf[:, 0:2].copy().view(np.float16).reshape(n_blk).astype(np.float32)
+        qs = buf[:, 2:18]
+        nf = int(np.count_nonzero(~np.isfinite(d)))
+        zs = int(np.count_nonzero(d == 0.0))
+        lo = KVALUES_IQ4NL[qs & 0x0F]
+        hi = KVALUES_IQ4NL[qs >> 4]
+        vals = (np.concatenate([lo, hi], axis=1) * d[:, None]).reshape(-1)
+        return vals, {"total_blocks": n_blk, "zero_scale_blocks": zs, "nonfinite_scale_blocks": nf}
+
+    if ggml_type == "IQ4_XS":
+        d = buf[:, 0:2].copy().view(np.float16).reshape(n_blk).astype(np.float32)
+        scales_h = buf[:, 2:4].copy().view(np.uint16).reshape(n_blk)
+        scales_l = buf[:, 4:8]
+        qs = buf[:, 8:136]
+        nf = int(np.count_nonzero(~np.isfinite(d)))
+        zs = int(np.count_nonzero(d == 0.0))
+        vals = np.empty((n_blk, 256), dtype=np.float32)
+        for ib in range(8):
+            ls = ((scales_l[:, ib // 2] >> (4 * (ib % 2))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4)
+            dl = d * (ls.astype(np.float32) - 32.0)
+            q_chunk = qs[:, ib * 16 : (ib + 1) * 16]
+            lo = KVALUES_IQ4NL[q_chunk & 0x0F]
+            hi = KVALUES_IQ4NL[q_chunk >> 4]
+            vals[:, ib * 32 : ib * 32 + 16] = lo * dl[:, None]
+            vals[:, ib * 32 + 16 : (ib + 1) * 32] = hi * dl[:, None]
+        return vals.reshape(-1), {"total_blocks": n_blk, "zero_scale_blocks": zs, "nonfinite_scale_blocks": nf}
+
+    # MXFP4: [e: u8 (1B UE8M0), qs: u8 (16B E2M1)]
+    e = buf[:, 0]
+    qs = buf[:, 1:17]
+    nf = int(np.count_nonzero(e == 0xFF))
+    zs = int(np.count_nonzero(e == 0x00))
+    scale = np.where(e == 0xFF, np.float32(np.nan), np.ldexp(np.float32(1.0), e.astype(np.int32) - 127).astype(np.float32))
+    lo = E2M1_LUT[qs & 0x0F]
+    hi = E2M1_LUT[qs >> 4]
+    vals = np.empty((n_blk, 32), dtype=np.float32)
+    vals[:, 0::2] = lo
+    vals[:, 1::2] = hi
+    vals *= scale[:, None]
+    return vals.reshape(-1), {"total_blocks": n_blk, "zero_scale_blocks": zs, "nonfinite_scale_blocks": nf}
+
+
 def find_gguf_down_tensors(tensors: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
     """Return sorted (layer_id, tensor_info) for ffn_down / ffn_down_exps tensors."""
     out: list[tuple[int, dict[str, Any]]] = []

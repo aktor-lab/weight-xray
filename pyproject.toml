@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "weight-xray"
-version = "0.2.0"
-description = "Forensic dead-weight scanner, lossless/near-lossless pruner, and parity verifier for open-weight LLMs."
+version = "0.3.0"
+description = "Deterministic 7-scan forensic health suite, dead-weight scanner, lossless/near-lossless pruner, and parity verifier for open-weight LLMs."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

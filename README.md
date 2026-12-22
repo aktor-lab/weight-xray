@@ -1,8 +1,8 @@
 ![weight-xray](assets/social-preview.png)
 
-# weight-xray v0.2
+# weight-xray v0.3
 
-**Find and safely delete dead neurons in open-weight LLMs without downloading full shards.** Every number with a receipt.
+**Deterministic 7-scan forensic health suite, dead-weight scanner, and lossless pruner for open-weight LLMs without downloading full shards.** Every number with a receipt.
 
 Built by **Aktor Lab (`@AktorLab`)**: **Lasse (`@lasse_ai` / `Maxrio9`)** and **Niklas Lenz (`@niklaslenz_ai` / `Nipale-ai`)**.
 
@@ -27,21 +27,27 @@ uvx --with pillow --from git+https://github.com/aktor-lab/weight-xray weight-xra
 pip install "weight-xray[viz] @ git+https://github.com/aktor-lab/weight-xray.git"
 ```
 
-Then run your first check (streams `< 30 MB`, saves `REPORT.md`, `summary.json`, interactive `report.html`, and `dot_matrix.png` inside `./audit-out`):
+Then run your first check (streams `< 30 MB`, saves `REPORT.md`, `summary.json`, interactive `report.html`, and `dot_matrix.png` inside `./audit-out`, or runs the 7-scan v0.3 health suite into `./health-out`):
 
 ```bash
 weight-xray doctor
+weight-xray health mistralai/NemoChonk-Nano-95B-A7B-Preview --out ./health-out --mode quick --max-gb 0.5
 weight-xray audit mistralai/NemoChonk-Nano-95B-A7B-Preview --out ./audit-out --mode quick --max-gb 0.3
 ```
 
 **Windows Command Prompt tip:** Use `set CUDA_VISIBLE_DEVICES=` before running (or skip it; `weight-xray` never touches your GPU).
 **Using an AI coding agent?** Point your agent to [`SKILL.md`](SKILL.md). Even a small local model (`Qwen4-35B-A3B`) can check models in 1-2 tool calls.
 
-### More Commands (Local Pruning, Verification & Web UI)
+### More Commands (7-Scan Health Suite, Local Pruning, Verification & Web UI)
 
 CPU-only, supports **7 formats**: `BF16`, `F16`/`F32`, `FP8`, `MXFP4`/`NVFP4`, `GGUF` (single & split), `EXL3`, and `FITQ`.
 
 ```bash
+# Deterministic 7-scan forensic health suite over HTTP Range (zero shards saved)
+# Emits health_summary.json & HEALTH_REPORT.md (outliers, MoE routers, quant corruption,
+# norm gammas, effective rank, MTP/vision aux modules, header-only VRAM & 128K card fit)
+weight-xray health <org/repo> --out ./health-out --mode quick --max-gb 0.5
+
 # Prune-before-quantize on a local BF16/F16/F32 checkpoint with format-alignment guards
 weight-xray prune ./model --out ./model-pruned --mode exact --layout ragged --target-format nvfp4 --align 16 --dry-run
 weight-xray prune ./model --out ./model-pruned --mode exact --layout ragged --target-format nvfp4 --align 16
@@ -114,7 +120,8 @@ Dogfooding with `Qwen4-35B-A3B` immediately caught two real JSON-reporting frict
 | Command | Purpose |
 |---|---|
 | `weight-xray doctor` | Check Python, optional Pillow/torch/safetensors, and HF auth status |
-| `weight-xray audit <target> --out <dir>` | 1-command audit emitting `summary.json`, `REPORT.md`, `report.html`, `dot_matrix.svg/.png` |
+| `weight-xray health <target> --out <dir>` | 7-scan deterministic forensic health suite emitting `health_summary.json` and `HEALTH_REPORT.md` |
+| `weight-xray audit <target> --out <dir>` | 1-command dead-neuron audit emitting `summary.json`, `REPORT.md`, `report.html`, `dot_matrix.svg/.png` |
 | `weight-xray scan <target>` | Scan HF repo (HTTP Range), local `.safetensors`, `.gguf`, `EXL3`, or `FITQ` |
 | `weight-xray prune <dir> --out <out>` | Lossless/near-lossless compaction (`uniform`/`ragged`, `--target-format`, `--dry-run`) |
 | `weight-xray verify <orig> <pruned>` | Parity check on Gaussian + heavy-tailed sparse Laplace inputs |
@@ -123,17 +130,17 @@ Dogfooding with `Qwen4-35B-A3B` immediately caught two real JSON-reporting frict
 
 ---
 
-## Roadmap: Next HTTP-Range Forensic Scans
+## v0.3 Deterministic 7-Scan Forensic Health Suite (`weight-xray health`)
 
-All planned scans preserve the same zero-shard-download HTTP-Range architecture:
+All 7 checks preserve the same zero-shard-download HTTP-Range architecture and return deterministic `PASS` / `WARN` / `FAIL` / `SKIP` verdicts plus exact numeric receipts in `health_summary.json` and `HEALTH_REPORT.md`:
 
-1. **Outlier / kurtosis quant-killer channels** (per-channel max-to-RMS ratios and kurtosis spikes that wreck 4-bit/8-bit quantizers)
-2. **Collapsed or collinear MoE routers** (dead gates, duplicate routing vectors, and rank-deficient router projections)
-3. **Quant corruption checks** (`NaN`/`Inf`, subnormals, clipping saturation, and unprotected norms or `lm_head` tensors)
-4. **RMSNorm / LayerNorm gamma explosions** (runaway norm weights that destabilize low-precision activations)
-5. **Layer effective-rank / low-rank redundancy** (randomized SVD spectrum estimation directly from HTTP-Range slices)
-6. **Bundled MTP drafter & vision `mmproj` health checks** (end-to-end forensic checks on speculative drafters and multimodal projectors)
-7. **Exact VRAM & 128K context fit receipts from headers** (deterministic weight + KV-cache + activation budgets without downloading weights)
+1. **`outliers`** (per-channel `max(|w|)/median(rms)` spike ratios and excess kurtosis spikes that break 4-bit/8-bit quantizers)
+2. **`moe_routers`** (row L2 norm skew, starved experts, and pairwise cosine collinearity across MoE `gate.weight` routers; `SKIP` on dense models)
+3. **`quant_corruption`** (`NaN`/`Inf`, subnormal floods, saturated FP8/FP4/F16 blocks, UE8M0/`F8_E8M0` scale checks, and low-bit precision checks on sensitive headers `lm_head`, `embed_tokens`, `norm`, `router`)
+4. **`norm_gammas`** (1D RMSNorm/LayerNorm gamma explosions `>50`, dead channels, and negative gammas, accounting cleanly for Gemma/zero-centered `1+w` shifts)
+5. **`effective_rank`** (pure-NumPy deterministic randomized SVD stable rank and 99%-energy rank ratio on sampled projections)
+6. **`aux_modules`** (bundled MTP/speculative drafter and vision/`mmproj` health checks; `SKIP` when absent)
+7. **`vram_fit`** (header-only `<2 MB` exact weight GiB + dtype breakdown, theoretical 8K/32K/128K KV cache in BF16 and FP8 respecting GQA, MLA, hybrid SSM/linear attention, and sliding-window configs, and card-fit matrix across 16/24/32/48/96/128 GB)
 
 ---
 

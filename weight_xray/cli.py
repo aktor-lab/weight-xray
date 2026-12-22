@@ -2,6 +2,7 @@
 Zero-friction CLI entry point for weight-xray.
 
 Subcommands:
+  - health  7-scan deterministic forensic health suite emitting health_summary.json & HEALTH_REPORT.md
   - audit   1-command forensic audit emitting summary.json, REPORT.md, report.html, dot_matrix.svg/.png
   - scan    Scan a Hugging Face repo ID (HTTP Range), local safetensors dir/file, or .gguf
   - doctor  Check environment, optional dependencies, and HF auth status (no token leaked)
@@ -23,6 +24,7 @@ from typing import Any
 
 from . import __version__
 from .dot_matrix import render_dot_matrix_png, render_dot_matrix_svg
+from .health import render_health_markdown, run_health_suite
 from .hf_range import GatedRepoError, RepoNotFoundError, has_hf_token
 from .pruner import FORMAT_ALIGNMENT_SPECS, prune_model
 from .render import format_terminal_report, render_html, render_svg
@@ -151,6 +153,30 @@ def _render_audit_markdown(summary: dict[str, Any]) -> str:
             lines.append(f"- {c}")
         lines.append("")
     return "\n".join(lines) + "\n"
+
+
+def _cmd_health(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rep = run_health_suite(
+        target=args.target,
+        mode=args.mode,
+        max_gb=args.max_gb,
+        workers=args.workers,
+        revision=args.revision,
+    )
+    (out_dir / "health_summary.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "HEALTH_REPORT.md").write_text(render_health_markdown(rep), encoding="utf-8")
+
+    chk_str = " ".join(
+        f"{k}={v['status']}" for k, v in (rep.get("checks") or {}).items()
+    )
+    print(
+        f"weight-xray health [{rep['overall_status']}] {args.target} -> {out_dir} "
+        f"(status={rep['status']}, format={rep['format']}, {chk_str}, "
+        f"net={rep['network_mb_downloaded']:.2f}MB, {rep['elapsed_sec']:.2f}s)"
+    )
+    return 0
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
@@ -384,6 +410,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  weight-xray doctor\n"
+            "  weight-xray health mistralai/Mixtral-8x7B-v0.1 --out ./health-out --mode quick --max-gb 0.5\n"
             "  weight-xray audit mistralai/Mistral-7B-Instruct-v0.3 --out ./audit-out\n"
             "  weight-xray scan ./model.gguf --mode quick\n"
             "  weight-xray prune ./model --out ./model-pruned --layout uniform --target-format nvfp4 --align 16 --dry-run\n"
@@ -394,6 +421,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--version", action="version", version=f"weight-xray {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
+
+    sp_health = sub.add_parser(
+        "health",
+        help="7-scan deterministic forensic health suite emitting health_summary.json & HEALTH_REPORT.md",
+    )
+    sp_health.add_argument("target", help="HF repo ID (org/name), local directory, .safetensors, or .gguf")
+    sp_health.add_argument("--out", required=True, help="Output directory for health_summary.json & HEALTH_REPORT.md")
+    sp_health.add_argument("--mode", choices=("quick", "deep", "exhaustive"), default="quick")
+    sp_health.add_argument("--max-gb", type=float, default=0.5)
+    sp_health.add_argument("--workers", type=int, default=8)
+    sp_health.add_argument("--revision", default="main", help="HF repo branch/tag")
+    sp_health.set_defaults(func=_cmd_health)
 
     sp_audit = sub.add_parser("audit", help="1-command audit emitting summary.json, REPORT.md, report.html, dot_matrix.svg/.png")
     sp_audit.add_argument("target", help="HF repo ID (org/name), local directory, .safetensors, or .gguf")
