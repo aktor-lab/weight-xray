@@ -63,6 +63,10 @@ weight-xray verify ./model ./model-pruned --samples 32
 #   custom layout and is not directly loadable by stock Hugging Face Transformers.
 # - verify checks sampled MLP/MoE expert blocks on synthetic Gaussian and
 #   sparse-Laplace probes; it does not load the full LM or test end-to-end logits.
+# - Packed MXFP4 (--allow-reblock) outputs are decoded with sibling scales during
+#   verify; FP8-quantized sources are refused because block scales would go stale.
+#   MXFP4 re-blocking is near-lossless (see Honest Catch 6), so ragged verify can
+#   report > 1e-5 relative L2 and fail the strict exact gate by design.
 
 # Launch the Polar Studio Light local Web UI (zero Node/npm)
 weight-xray ui --port 8765

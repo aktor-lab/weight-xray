@@ -14,9 +14,10 @@ Supports:
                      Ragged output is a custom packed layout and is not directly
                      loadable by stock Hugging Face Transformers.
 
-Safety guardrails:
-  - Refuses packed MXFP4/NVFP4 (U8/I8) column-major pruning unless --allow-reblock is passed.
-  - Refuses --mode near-zero without paired up_proj/w1 verification unless --skip-paired-check is passed.
+ Safety guardrails:
+   - Refuses packed MXFP4/NVFP4 (U8/I8) column-major pruning unless --allow-reblock is passed.
+   - Refuses FP8-quantized weights (F8_E4M3/F8_E5M2) whose block scales would go stale.
+   - Refuses --mode near-zero without paired up_proj/w1 verification unless --skip-paired-check is passed.
   - Refuses an --out path equal to, inside of, or a parent of the source model directory.
 """
 
@@ -285,6 +286,11 @@ def prune_model(
 
     if sample_key is not None:
         sample_dt = get_dtype(sample_key)
+        if sample_dt in ("F8_E4M3", "F8_E5M2"):
+            raise ValueError(
+                "Refusing to prune FP8-quantized weights: sibling block scales would become stale. "
+                "Prune source BF16/F16/F32 weights before quantizing."
+            )
         if sample_dt in ("U8", "I8"):
             if not allow_reblock:
                 raise ValueError(

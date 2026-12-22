@@ -267,6 +267,22 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
         def log_message(self, format: str, *args: Any) -> None:
             return  # quiet clean stdout
 
+        _allowed_hostnames = (
+            {"127.0.0.1", "localhost", "::1"}
+            if str(host).strip().lower() in ("127.0.0.1", "localhost", "::1")
+            else None
+        )
+
+        def _host_allowed(self) -> bool:
+            if self._allowed_hostnames is None:
+                return True
+            raw_host = (self.headers.get("Host") or "").strip()
+            try:
+                hostname = (urlsplit("//" + raw_host).hostname or "").lower()
+            except ValueError:
+                hostname = ""
+            return hostname in self._allowed_hostnames
+
         def _send_bytes(self, body: bytes, content_type: str, code: int = 200, filename: str | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
@@ -286,6 +302,9 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
             )
 
         def do_GET(self) -> None:
+            if not self._host_allowed():
+                self._send_json({"error": "Host not allowed"}, code=403)
+                return
             path = urlparse(self.path).path
             if path == "/":
                 self._send_bytes(_SPA_HTML.encode("utf-8"), "text/html; charset=utf-8")
@@ -333,6 +352,9 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
                 self._send_json({"error": "Not found"}, code=404)
 
         def do_POST(self) -> None:
+            if not self._host_allowed():
+                self._send_json({"error": "Host not allowed"}, code=403)
+                return
             path = urlparse(self.path).path
             if path != "/api/scan":
                 self._send_json({"error": "Not found"}, code=404)

@@ -607,6 +607,10 @@ def test_mxfp4_allow_reblock_pruning_and_nvfp4_not_implemented(tmp_path: Path):
         y_prun = np.square(np.maximum(0.0, x @ u_prun.T)) @ d_prun.T
         assert np.allclose(y_orig, y_prun, atol=1e-5)
 
+    v_uni = verify_pruned_model(src, uni_out, samples=8, seed=0)
+    assert v_uni["passed"] is True
+    assert v_uni["max_abs_err"] <= 1e-5
+
     # With --allow-reblock (ragged, align=32): must write packed weights + scales cleanly
     rag_out = tmp_path / "mxfp4_rag"
     prune_model(src, rag_out, layout="ragged", align=32, allow_reblock=True)
@@ -615,6 +619,11 @@ def test_mxfp4_allow_reblock_pruning_and_nvfp4_not_implemented(tmp_path: Path):
     w2ts, _ = read_tensor_numpy(rag_shard, "layers.0.experts_ragged.down_proj_t_scale")
     assert w2t.shape == (96, 16)
     assert w2ts.shape == (96, 1)
+
+    v_rag = verify_pruned_model(src, rag_out, samples=8, seed=0)
+    assert v_rag["full_model_logits_checked"] is False
+    assert v_rag["min_cosine_sim"] > 0.999
+    assert v_rag["max_rel_l2"] < 0.05
 
     # NVFP4 (F8_E4M3 scales) with --allow-reblock must raise NotImplementedError
     nv_src = tmp_path / "nvfp4_src"
@@ -630,6 +639,37 @@ def test_mxfp4_allow_reblock_pruning_and_nvfp4_not_implemented(tmp_path: Path):
     )
     with pytest.raises(NotImplementedError, match="OCP MXFP4"):
         prune_model(nv_src, tmp_path / "nv_out", layout="uniform", align=32, allow_reblock=True)
+
+
+def test_prune_refuses_fp8_weights_with_scales(tmp_path: Path):
+    src = tmp_path / "fp8_src"
+    src.mkdir()
+    (src / "config.json").write_text(
+        json.dumps({"model_type": "llama", "hidden_size": 16, "intermediate_size": 256}),
+        encoding="utf-8",
+    )
+    down = np.full((16, 256), 0x38, dtype=np.uint8)
+    down[:, :64] = 0
+    up = np.full((256, 16), 0x38, dtype=np.uint8)
+    gate = np.full((256, 16), 0x38, dtype=np.uint8)
+    down_scale = np.ones((16, 2), dtype=np.float32)
+    up_scale = np.ones((256, 1), dtype=np.float32)
+    gate_scale = np.ones((256, 1), dtype=np.float32)
+    write_safetensors_file(
+        src / "model.safetensors",
+        {
+            "model.layers.0.mlp.down_proj.weight": (down, "F8_E4M3"),
+            "model.layers.0.mlp.down_proj.weight_scale": (down_scale, "F32"),
+            "model.layers.0.mlp.up_proj.weight": (up, "F8_E4M3"),
+            "model.layers.0.mlp.up_proj.weight_scale": (up_scale, "F32"),
+            "model.layers.0.mlp.gate_proj.weight": (gate, "F8_E4M3"),
+            "model.layers.0.mlp.gate_proj.weight_scale": (gate_scale, "F32"),
+        },
+    )
+    out = tmp_path / "fp8_out"
+    with pytest.raises(ValueError, match="FP8-quantized"):
+        prune_model(src, out, layout="uniform", align=16)
+    assert not out.exists()
 
 
 def test_p1_safety_caps_and_path_traversal(tmp_path: Path):
@@ -987,6 +1027,14 @@ def test_web_ui_rejects_csrf_and_invalid_scan_params():
             _post(b'{"target":"x","max_gb":1.5}', {"Content-Type": "application/json"})
             == 200
         )
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/health", headers={"Host": "evil.example"}
+        )
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("Expected 403 for non-loopback Host header")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
     finally:
         srv.shutdown()
         srv.server_close()
