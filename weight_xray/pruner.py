@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 
 from . import __version__
-from .arch import detect_model_plan
+from .arch import detect_model_plan, find_scale_key
 from .formats import (
     analyze_tensor,
     bf16_u16_to_f32,
@@ -41,6 +41,7 @@ from .safetensors_io import (
     parse_safetensors_header,
     read_tensor_numpy,
     read_tensor_raw,
+    resolve_shard_path,
     write_safetensors_file,
 )
 
@@ -102,6 +103,39 @@ def _pad_or_slice_cols(arr: np.ndarray, keep_idx: np.ndarray, target_width: int)
         pad = np.zeros((arr.shape[0], target_width - sliced.shape[1]), dtype=arr.dtype)
         return np.concatenate([sliced, pad], axis=1)
     return np.ascontiguousarray(sliced)
+
+
+def _reblock_mxfp4_cols(
+    arr: np.ndarray,
+    scale_arr: np.ndarray,
+    st_dtype: str,
+    keep_idx: np.ndarray,
+    target_width: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Dequantize MXFP4 2D matrix, slice/pad logical columns, and re-block via quant_mxfp4_rows."""
+    if target_width % 32 != 0:
+        raise ValueError(
+            f"MXFP4 --allow-reblock requires aligned width to be a multiple of 32 "
+            f"(got {target_width}; pass --align 32 or a higher multiple of 32)."
+        )
+    f32 = dequant_mxfp4(arr, scale_arr)
+    sliced = _pad_or_slice_cols(f32, keep_idx, target_width)
+    packed_u8, new_scale_u8 = quant_mxfp4_rows(sliced)
+    packed = packed_u8.view(np.int8) if st_dtype == "I8" else packed_u8
+    return np.ascontiguousarray(packed), np.ascontiguousarray(new_scale_u8)
+
+
+def _slice_mxfp4_rows(
+    arr: np.ndarray,
+    scale_arr: np.ndarray,
+    keep_idx: np.ndarray,
+    target_width: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Slice/pad rows of a packed MXFP4 weight matrix and its sibling UE8M0 scale matrix."""
+    return (
+        _pad_or_slice_rows(arr, keep_idx, target_width),
+        _pad_or_slice_rows(scale_arr, keep_idx, target_width),
+    )
 
 
 def _update_config(cfg: dict[str, Any], kind: str, new_width: int) -> dict[str, Any]:
@@ -190,13 +224,38 @@ def prune_model(
     hdr_cache: dict[str, tuple[int, dict[str, Any]]] = {}
 
     def get_tensor(key: str) -> tuple[np.ndarray, str]:
-        return read_tensor_numpy(root / wm[key], key, header_cache=hdr_cache)
+        return read_tensor_numpy(resolve_shard_path(root, wm[key]), key, header_cache=hdr_cache)
 
     def get_dtype(key: str) -> str:
-        p = str(root / wm[key])
+        p = str(resolve_shard_path(root, wm[key]))
         if p not in hdr_cache:
             hdr_cache[p] = parse_safetensors_header(p)
         return hdr_cache[p][1][key]["dtype"]
+
+    def get_mxfp4_scale(key: str, arr: np.ndarray, dt: str) -> tuple[str | None, np.ndarray | None, str | None]:
+        if dt not in ("U8", "I8"):
+            return None, None, None
+        skey = find_scale_key(wm, key)
+        if skey is None:
+            raise NotImplementedError(
+                f"--allow-reblock requires OCP MXFP4 (U8/I8 weights + U8 UE8M0 32-element weight_scale); "
+                f"tensor '{key}' has no sibling scale tensor. Prune source BF16/F16/F32 weights before quantizing."
+            )
+        sc_arr, sc_dt = get_tensor(skey)
+        logical_k = int(arr.shape[-1]) * 2
+        if (
+            sc_dt != "U8"
+            or sc_arr.shape[:-1] != arr.shape[:-1]
+            or (logical_k % 32) != 0
+            or sc_arr.shape[-1] != (logical_k // 32)
+        ):
+            raise NotImplementedError(
+                f"--allow-reblock currently supports OCP MXFP4 (U8 UE8M0 32-element scales) only; "
+                f"tensor '{key}' has scale '{skey}' with dtype={sc_dt}, shape={list(sc_arr.shape)} "
+                f"(expected U8 with shape {list(arr.shape[:-1]) + [logical_k // 32]}). "
+                "Prune source BF16/F16/F32 weights before quantizing."
+            )
+        return skey, sc_arr, sc_dt
 
     # Safety guardrail 1: inspect dtypes for packed MXFP4/NVFP4
     sample_key = None
@@ -211,13 +270,20 @@ def prune_model(
 
     if sample_key is not None:
         sample_dt = get_dtype(sample_key)
-        if sample_dt in ("U8", "I8") and not allow_reblock:
-            raise ValueError(
-                f"Refusing to prune packed MXFP4/NVFP4 ({sample_dt}) column-major weights without --allow-reblock. "
-                "Deleting dead columns shifts 32-neuron UE8M0 scale blocks and introduces ~4% relative L2 "
-                "re-blocking weight error (unlike lossless BF16/FP16/FP32 deletion). "
-                "Pass --allow-reblock to proceed explicitly."
-            )
+        if sample_dt in ("U8", "I8"):
+            if not allow_reblock:
+                raise ValueError(
+                    f"Refusing to prune packed MXFP4/NVFP4 ({sample_dt}) column-major weights without --allow-reblock. "
+                    "Deleting dead columns shifts 32-neuron UE8M0 scale blocks and introduces ~4% relative L2 "
+                    "re-blocking weight error (unlike lossless BF16/FP16/FP32 deletion). "
+                    "Pass --allow-reblock to proceed explicitly."
+                )
+            sample_arr, _ = get_tensor(sample_key)
+            get_mxfp4_scale(sample_key, sample_arr, sample_dt)
+            if align % 32 != 0:
+                raise ValueError(
+                    f"MXFP4 --allow-reblock requires --align to be a positive multiple of 32 (got {align})."
+                )
 
     # Safety guardrail 2: near-zero requires paired up_proj/w1 verification
     if mode == "near-zero" and not skip_paired_check:
@@ -265,14 +331,25 @@ def prune_model(
             handled_keys.add(dk)
             if dt in ("U8", "I8") and not allow_reblock:
                 raise ValueError(f"Packed dtype {dt} requires --allow-reblock")
+            d_skey, d_sc_arr, d_sc_dt = get_mxfp4_scale(dk, down_arr, dt)
+            if d_skey is not None:
+                handled_keys.add(d_skey)
 
-            out_axis = 0 if (plan.hidden_size is None or down_arr.shape[0] == plan.hidden_size) else 1
-            dead_mask = _dead_mask_from_tensor(down_arr, dt, out_axis, mode, rms_thresh)
+            eff_rows = down_arr.shape[0]
+            eff_cols = down_arr.shape[1] * (2 if dt in ("U8", "I8") else 1)
+            out_axis = 0 if (plan.hidden_size is None or eff_rows == plan.hidden_size) else 1
+            dead_mask = _dead_mask_from_tensor(
+                down_arr, dt, out_axis, mode, rms_thresh, scale_arr=d_sc_arr, scale_dtype=d_sc_dt
+            )
             orig_w = int(dead_mask.size)
 
+            u_skey = u_sc_arr = u_sc_dt = None
             if uk is not None:
                 up_arr, u_dt = get_tensor(uk)
                 handled_keys.add(uk)
+                u_skey, u_sc_arr, u_sc_dt = get_mxfp4_scale(uk, up_arr, u_dt)
+                if u_skey is not None:
+                    handled_keys.add(u_skey)
                 if mode == "near-zero" and not skip_paired_check:
                     up_dead = _dead_mask_from_tensor(up_arr, u_dt, 1, mode, rms_thresh)
                     dead_mask = dead_mask & up_dead
@@ -282,9 +359,13 @@ def prune_model(
 
             gate_arr = None
             g_dt = dt
+            g_skey = g_sc_arr = g_sc_dt = None
             if gk is not None:
                 gate_arr, g_dt = get_tensor(gk)
                 handled_keys.add(gk)
+                g_skey, g_sc_arr, g_sc_dt = get_mxfp4_scale(gk, gate_arr, g_dt)
+                if g_skey is not None:
+                    handled_keys.add(g_skey)
 
             alive_idx = np.flatnonzero(~dead_mask)
             n_alive = int(alive_idx.size)
@@ -293,7 +374,8 @@ def prune_model(
             uniform_widths_seen.append(new_w)
 
             factor = 1 + (1 if uk else 0) + (1 if gk else 0)
-            bpn = down_arr.shape[out_axis] * bytes_per_element(dt) * factor
+            hidden_dim = int(eff_rows if out_axis == 0 else eff_cols)
+            bpn = hidden_dim * bytes_per_element(dt) * factor
             orig_b = orig_w * bpn
             new_b = new_w * bpn
             orig_bytes_total += int(round(orig_b))
@@ -321,22 +403,43 @@ def prune_model(
             }
 
             if not dry_run:
-                if out_axis == 0:
+                if dt in ("U8", "I8"):
+                    assert d_skey is not None and d_sc_arr is not None
+                    if out_axis == 0:
+                        pw, ps = _reblock_mxfp4_cols(down_arr, d_sc_arr, dt, alive_idx, new_w)
+                    else:
+                        pw, ps = _slice_mxfp4_rows(down_arr, d_sc_arr, alive_idx, new_w)
+                    out_tensors[dk] = (pw, dt)
+                    out_tensors[d_skey] = (ps, "U8")
+                elif out_axis == 0:
                     out_tensors[dk] = (_pad_or_slice_cols(down_arr, alive_idx, new_w), dt)
                 else:
                     out_tensors[dk] = (_pad_or_slice_rows(down_arr, alive_idx, new_w), dt)
+
                 if up_arr is not None and uk is not None:
-                    out_tensors[uk] = (_pad_or_slice_rows(up_arr, alive_idx, new_w), u_dt)
+                    if u_dt in ("U8", "I8"):
+                        assert u_skey is not None and u_sc_arr is not None
+                        pw, ps = _slice_mxfp4_rows(up_arr, u_sc_arr, alive_idx, new_w)
+                        out_tensors[uk] = (pw, u_dt)
+                        out_tensors[u_skey] = (ps, "U8")
+                    else:
+                        out_tensors[uk] = (_pad_or_slice_rows(up_arr, alive_idx, new_w), u_dt)
                 if gate_arr is not None and gk is not None:
-                    out_tensors[gk] = (_pad_or_slice_rows(gate_arr, alive_idx, new_w), g_dt)
+                    if g_dt in ("U8", "I8"):
+                        assert g_skey is not None and g_sc_arr is not None
+                        pw, ps = _slice_mxfp4_rows(gate_arr, g_sc_arr, alive_idx, new_w)
+                        out_tensors[gk] = (pw, g_dt)
+                        out_tensors[g_skey] = (ps, "U8")
+                    else:
+                        out_tensors[gk] = (_pad_or_slice_rows(gate_arr, alive_idx, new_w), g_dt)
 
     elif plan.kind == "moe_2d":
         for L in plan.layer_ids:
             exps = sorted(plan.routed_down[L])
             alive_idx_list: list[np.ndarray] = []
-            expert_down: dict[int, tuple[np.ndarray, str]] = {}
-            expert_up: dict[int, tuple[np.ndarray, str]] = {}
-            expert_gate: dict[int, tuple[np.ndarray, str]] = {}
+            expert_down: dict[int, tuple[np.ndarray, str, str | None, np.ndarray | None]] = {}
+            expert_up: dict[int, tuple[np.ndarray, str, str | None, np.ndarray | None]] = {}
+            expert_gate: dict[int, tuple[np.ndarray, str, str | None, np.ndarray | None]] = {}
             orig_w = 0
             hidden_dim = 0
             dt0 = "BF16"
@@ -346,35 +449,50 @@ def prune_model(
                 dk = plan.routed_down[L][E]
                 down_arr, dt = get_tensor(dk)
                 handled_keys.add(dk)
+                if dt in ("U8", "I8") and not allow_reblock:
+                    raise ValueError(f"Packed dtype {dt} requires --allow-reblock")
+                d_skey, d_sc_arr, d_sc_dt = get_mxfp4_scale(dk, down_arr, dt)
+                if d_skey is not None:
+                    handled_keys.add(d_skey)
                 dt0 = dt
-                out_axis = 0 if (plan.hidden_size is None or down_arr.shape[0] == plan.hidden_size) else 1
-                hidden_dim = int(down_arr.shape[out_axis])
-                dead_mask = _dead_mask_from_tensor(down_arr, dt, out_axis, mode, rms_thresh)
+                eff_rows = down_arr.shape[0]
+                eff_cols = down_arr.shape[1] * (2 if dt in ("U8", "I8") else 1)
+                out_axis = 0 if (plan.hidden_size is None or eff_rows == plan.hidden_size) else 1
+                hidden_dim = int(eff_rows if out_axis == 0 else eff_cols)
+                dead_mask = _dead_mask_from_tensor(
+                    down_arr, dt, out_axis, mode, rms_thresh, scale_arr=d_sc_arr, scale_dtype=d_sc_dt
+                )
                 orig_w = int(dead_mask.size)
 
                 uk = plan.routed_up.get((L, E))
                 if uk is not None:
                     up_arr, u_dt = get_tensor(uk)
                     handled_keys.add(uk)
+                    u_skey, u_sc_arr, _ = get_mxfp4_scale(uk, up_arr, u_dt)
+                    if u_skey is not None:
+                        handled_keys.add(u_skey)
                     n_mats = max(n_mats, 2)
                     if mode == "near-zero" and not skip_paired_check:
                         up_dead = _dead_mask_from_tensor(up_arr, u_dt, 1, mode, rms_thresh)
                         dead_mask = dead_mask & up_dead
                     if not dry_run:
-                        expert_up[E] = (up_arr, u_dt)
+                        expert_up[E] = (up_arr, u_dt, u_skey, u_sc_arr)
 
                 gk = plan.routed_gate.get((L, E))
                 if gk is not None:
                     gate_arr, g_dt = get_tensor(gk)
                     handled_keys.add(gk)
+                    g_skey, g_sc_arr, _ = get_mxfp4_scale(gk, gate_arr, g_dt)
+                    if g_skey is not None:
+                        handled_keys.add(g_skey)
                     n_mats = max(n_mats, 3)
                     if not dry_run:
-                        expert_gate[E] = (gate_arr, g_dt)
+                        expert_gate[E] = (gate_arr, g_dt, g_skey, g_sc_arr)
 
                 alive_idx = np.flatnonzero(~dead_mask)
                 alive_idx_list.append(alive_idx)
                 if not dry_run:
-                    expert_down[E] = (down_arr, dt)
+                    expert_down[E] = (down_arr, dt, d_skey, d_sc_arr)
 
             alive_counts = [int(a.size) for a in alive_idx_list]
             max_alive = max(alive_counts)
@@ -421,53 +539,116 @@ def prune_model(
                     for i, E in enumerate(exps):
                         idx = alive_idx_list[i]
                         dk = plan.routed_down[L][E]
-                        d_arr, d_dt = expert_down[E]
-                        out_axis = 0 if (plan.hidden_size is None or d_arr.shape[0] == plan.hidden_size) else 1
-                        if out_axis == 0:
+                        d_arr, d_dt, d_skey, d_sc = expert_down[E]
+                        eff_rows = d_arr.shape[0]
+                        out_axis = 0 if (plan.hidden_size is None or eff_rows == plan.hidden_size) else 1
+                        if d_dt in ("U8", "I8"):
+                            assert d_skey is not None and d_sc is not None
+                            if out_axis == 0:
+                                pw, ps = _reblock_mxfp4_cols(d_arr, d_sc, d_dt, idx, u_w)
+                            else:
+                                pw, ps = _slice_mxfp4_rows(d_arr, d_sc, idx, u_w)
+                            out_tensors[dk] = (pw, d_dt)
+                            out_tensors[d_skey] = (ps, "U8")
+                        elif out_axis == 0:
                             out_tensors[dk] = (_pad_or_slice_cols(d_arr, idx, u_w), d_dt)
                         else:
                             out_tensors[dk] = (_pad_or_slice_rows(d_arr, idx, u_w), d_dt)
+
                         if E in expert_up:
                             uk = plan.routed_up[(L, E)]
-                            out_tensors[uk] = (_pad_or_slice_rows(expert_up[E][0], idx, u_w), expert_up[E][1])
+                            u_arr, u_dt, u_skey, u_sc = expert_up[E]
+                            if u_dt in ("U8", "I8"):
+                                assert u_skey is not None and u_sc is not None
+                                pw, ps = _slice_mxfp4_rows(u_arr, u_sc, idx, u_w)
+                                out_tensors[uk] = (pw, u_dt)
+                                out_tensors[u_skey] = (ps, "U8")
+                            else:
+                                out_tensors[uk] = (_pad_or_slice_rows(u_arr, idx, u_w), u_dt)
                         if E in expert_gate:
                             gk = plan.routed_gate[(L, E)]
-                            out_tensors[gk] = (_pad_or_slice_rows(expert_gate[E][0], idx, u_w), expert_gate[E][1])
+                            g_arr, g_dt, g_skey, g_sc = expert_gate[E]
+                            if g_dt in ("U8", "I8"):
+                                assert g_skey is not None and g_sc is not None
+                                pw, ps = _slice_mxfp4_rows(g_arr, g_sc, idx, u_w)
+                                out_tensors[gk] = (pw, g_dt)
+                                out_tensors[g_skey] = (ps, "U8")
+                            else:
+                                out_tensors[gk] = (_pad_or_slice_rows(g_arr, idx, u_w), g_dt)
                 else:
                     # Ragged packed tensors per layer (neuron-major for coalesced reads)
                     total_i = offsets[-1]
-                    d0_arr, d0_dt = expert_down[exps[0]]
+                    d0_arr, d0_dt, _, _ = expert_down[exps[0]]
                     out_axis0 = 0 if (plan.hidden_size is None or d0_arr.shape[0] == plan.hidden_size) else 1
-                    w2t_packed = np.zeros((total_i, d0_arr.shape[out_axis0]), dtype=d0_arr.dtype)
-                    w1_packed = None
-                    w3_packed = None
+
+                    if d0_dt in ("U8", "I8"):
+                        if hidden_dim % 32 != 0:
+                            raise NotImplementedError(
+                                f"MXFP4 ragged neuron-major packing requires hidden_size multiple of 32 (got {hidden_dim})."
+                            )
+                        w2t_f32 = np.zeros((total_i, hidden_dim), dtype=np.float32)
+                        for i, E in enumerate(exps):
+                            o0 = offsets[i]
+                            idx = alive_idx_list[i]
+                            n_a = int(idx.size)
+                            d_arr, _, _, d_sc = expert_down[E]
+                            assert d_sc is not None
+                            if n_a > 0:
+                                f32_e = dequant_mxfp4(d_arr, d_sc)
+                                if out_axis0 == 0:
+                                    w2t_f32[o0 : o0 + n_a] = f32_e[:, idx].T
+                                else:
+                                    w2t_f32[o0 : o0 + n_a] = f32_e[idx, :]
+                        w2t_u8, w2t_sc = quant_mxfp4_rows(w2t_f32)
+                        w2t_packed = w2t_u8.view(np.int8) if d0_dt == "I8" else w2t_u8
+                        out_tensors[f"layers.{L}.experts_ragged.down_proj_t"] = (w2t_packed, d0_dt)
+                        out_tensors[f"layers.{L}.experts_ragged.down_proj_t_scale"] = (w2t_sc, "U8")
+                    else:
+                        w2t_packed = np.zeros((total_i, d0_arr.shape[out_axis0]), dtype=d0_arr.dtype)
+                        for i, E in enumerate(exps):
+                            o0 = offsets[i]
+                            idx = alive_idx_list[i]
+                            n_a = int(idx.size)
+                            d_arr, _, _, _ = expert_down[E]
+                            if n_a > 0:
+                                if out_axis0 == 0:
+                                    w2t_packed[o0 : o0 + n_a] = d_arr[:, idx].T
+                                else:
+                                    w2t_packed[o0 : o0 + n_a] = d_arr[idx, :]
+                        out_tensors[f"layers.{L}.experts_ragged.down_proj_t"] = (w2t_packed, d0_dt)
+
                     if expert_up:
-                        u0_arr, u0_dt = expert_up[exps[0]]
+                        u0_arr, u0_dt, _, u0_sc = expert_up[exps[0]]
                         w1_packed = np.zeros((total_i, u0_arr.shape[1]), dtype=u0_arr.dtype)
-                    if expert_gate:
-                        g0_arr, g0_dt = expert_gate[exps[0]]
-                        w3_packed = np.zeros((total_i, g0_arr.shape[1]), dtype=g0_arr.dtype)
-
-                    for i, E in enumerate(exps):
-                        o0 = offsets[i]
-                        idx = alive_idx_list[i]
-                        n_a = int(idx.size)
-                        d_arr, _ = expert_down[E]
-                        if n_a > 0:
-                            if out_axis0 == 0:
-                                w2t_packed[o0 : o0 + n_a] = d_arr[:, idx].T
-                            else:
-                                w2t_packed[o0 : o0 + n_a] = d_arr[idx, :]
-                            if w1_packed is not None and E in expert_up:
+                        w1_sc = np.zeros((total_i, u0_sc.shape[1]), dtype=u0_sc.dtype) if u0_sc is not None else None
+                        for i, E in enumerate(exps):
+                            o0 = offsets[i]
+                            idx = alive_idx_list[i]
+                            n_a = int(idx.size)
+                            if n_a > 0 and E in expert_up:
                                 w1_packed[o0 : o0 + n_a] = expert_up[E][0][idx, :]
-                            if w3_packed is not None and E in expert_gate:
-                                w3_packed[o0 : o0 + n_a] = expert_gate[E][0][idx, :]
-
-                    out_tensors[f"layers.{L}.experts_ragged.down_proj_t"] = (w2t_packed, d0_dt)
-                    if w1_packed is not None:
+                                if w1_sc is not None and expert_up[E][3] is not None:
+                                    w1_sc[o0 : o0 + n_a] = expert_up[E][3][idx, :]
                         out_tensors[f"layers.{L}.experts_ragged.up_proj"] = (w1_packed, u0_dt)
-                    if w3_packed is not None:
+                        if w1_sc is not None:
+                            out_tensors[f"layers.{L}.experts_ragged.up_proj_scale"] = (w1_sc, "U8")
+
+                    if expert_gate:
+                        g0_arr, g0_dt, _, g0_sc = expert_gate[exps[0]]
+                        w3_packed = np.zeros((total_i, g0_arr.shape[1]), dtype=g0_arr.dtype)
+                        w3_sc = np.zeros((total_i, g0_sc.shape[1]), dtype=g0_sc.dtype) if g0_sc is not None else None
+                        for i, E in enumerate(exps):
+                            o0 = offsets[i]
+                            idx = alive_idx_list[i]
+                            n_a = int(idx.size)
+                            if n_a > 0 and E in expert_gate:
+                                w3_packed[o0 : o0 + n_a] = expert_gate[E][0][idx, :]
+                                if w3_sc is not None and expert_gate[E][3] is not None:
+                                    w3_sc[o0 : o0 + n_a] = expert_gate[E][3][idx, :]
                         out_tensors[f"layers.{L}.experts_ragged.gate_proj"] = (w3_packed, g0_dt)
+                        if w3_sc is not None:
+                            out_tensors[f"layers.{L}.experts_ragged.gate_proj_scale"] = (w3_sc, "U8")
+
                     out_tensors[f"layers.{L}.experts_ragged.offsets"] = (
                         np.array(offsets, dtype=np.int64),
                         "I64",
@@ -482,34 +663,57 @@ def prune_model(
             dk = plan.fused_down[L]
             down_arr, dt = get_tensor(dk)
             handled_keys.add(dk)
+            if dt in ("U8", "I8") and not allow_reblock:
+                raise ValueError(f"Packed dtype {dt} requires --allow-reblock")
+            d_skey, d_sc_arr, d_sc_dt = get_mxfp4_scale(dk, down_arr, dt)
+            if d_skey is not None:
+                handled_keys.add(d_skey)
             E_tot = down_arr.shape[0]
             uk = plan.fused_up.get(L)
             gk = plan.fused_gate.get(L)
             up_arr = gate_arr = None
             u_dt = g_dt = dt
+            u_skey = u_sc_arr = None
+            g_skey = g_sc_arr = None
             if uk is not None:
                 up_arr, u_dt = get_tensor(uk)
                 handled_keys.add(uk)
+                u_skey, u_sc_arr, _ = get_mxfp4_scale(uk, up_arr, u_dt)
+                if u_skey is not None:
+                    handled_keys.add(u_skey)
             if gk is not None:
                 gate_arr, g_dt = get_tensor(gk)
                 handled_keys.add(gk)
+                g_skey, g_sc_arr, _ = get_mxfp4_scale(gk, gate_arr, g_dt)
+                if g_skey is not None:
+                    handled_keys.add(g_skey)
 
+            eff_d1 = down_arr.shape[1]
+            eff_d2 = down_arr.shape[2] * (2 if dt in ("U8", "I8") else 1)
+            out_axis = 0 if (plan.hidden_size is None or eff_d1 == plan.hidden_size) else 1
             alive_idx_list = []
             for e in range(E_tot):
-                out_axis = 0 if (plan.hidden_size is None or down_arr.shape[1] == plan.hidden_size) else 1
-                dm = _dead_mask_from_tensor(down_arr[e], dt, out_axis, mode, rms_thresh)
+                dm = _dead_mask_from_tensor(
+                    down_arr[e],
+                    dt,
+                    out_axis,
+                    mode,
+                    rms_thresh,
+                    scale_arr=d_sc_arr[e] if d_sc_arr is not None else None,
+                    scale_dtype=d_sc_dt,
+                )
                 if up_arr is not None and mode == "near-zero" and not skip_paired_check:
                     dm = dm & _dead_mask_from_tensor(up_arr[e], u_dt, 1, mode, rms_thresh)
                 alive_idx_list.append(np.flatnonzero(~dm))
 
-            orig_w = int(down_arr.shape[2] if (plan.hidden_size is None or down_arr.shape[1] == plan.hidden_size) else down_arr.shape[1])
+            orig_w = int(eff_d2 if out_axis == 0 else eff_d1)
             alive_counts = [int(a.size) for a in alive_idx_list]
             max_alive = max(alive_counts)
             u_w = min(orig_w, max(align, ceil_mult(max_alive, align)))
             r_widths = [max(align, ceil_mult(c, align)) if c > 0 else align for c in alive_counts]
             uniform_widths_seen.append(u_w)
             n_mats = 1 + (1 if up_arr is not None else 0) + (1 if gate_arr is not None else 0)
-            hidden_dim = int(down_arr.shape[1] if (plan.hidden_size is None or down_arr.shape[1] == plan.hidden_size) else down_arr.shape[2])
+            hidden_dim = int(eff_d1 if out_axis == 0 else eff_d2)
             bpn = hidden_dim * bytes_per_element(dt) * n_mats
             orig_b = orig_w * E_tot * bpn
             uni_b = u_w * E_tot * bpn
@@ -543,40 +747,114 @@ def prune_model(
             }
             if not dry_run:
                 if layout == "uniform":
-                    out_d = np.zeros((E_tot, hidden_dim, u_w), dtype=down_arr.dtype)
-                    for e in range(E_tot):
-                        idx = alive_idx_list[e]
-                        out_d[e] = _pad_or_slice_cols(down_arr[e], idx, u_w)
-                    out_tensors[dk] = (out_d, dt)
+                    if dt in ("U8", "I8"):
+                        assert d_skey is not None and d_sc_arr is not None
+                        out_d = np.zeros((E_tot, hidden_dim, u_w // 2), dtype=down_arr.dtype)
+                        out_ds = np.zeros((E_tot, hidden_dim, u_w // 32), dtype=np.uint8)
+                        for e in range(E_tot):
+                            pw, ps = _reblock_mxfp4_cols(down_arr[e], d_sc_arr[e], dt, alive_idx_list[e], u_w)
+                            out_d[e] = pw
+                            out_ds[e] = ps
+                        out_tensors[dk] = (out_d, dt)
+                        out_tensors[d_skey] = (out_ds, "U8")
+                    else:
+                        out_d = np.zeros((E_tot, hidden_dim, u_w), dtype=down_arr.dtype)
+                        for e in range(E_tot):
+                            idx = alive_idx_list[e]
+                            out_d[e] = _pad_or_slice_cols(down_arr[e], idx, u_w)
+                        out_tensors[dk] = (out_d, dt)
                     if up_arr is not None and uk is not None:
                         out_u = np.zeros((E_tot, u_w, up_arr.shape[2]), dtype=up_arr.dtype)
+                        out_us = (
+                            np.zeros((E_tot, u_w, u_sc_arr.shape[2]), dtype=u_sc_arr.dtype)
+                            if u_sc_arr is not None
+                            else None
+                        )
                         for e in range(E_tot):
                             out_u[e] = _pad_or_slice_rows(up_arr[e], alive_idx_list[e], u_w)
+                            if out_us is not None and u_sc_arr is not None:
+                                out_us[e] = _pad_or_slice_rows(u_sc_arr[e], alive_idx_list[e], u_w)
                         out_tensors[uk] = (out_u, u_dt)
+                        if out_us is not None and u_skey is not None:
+                            out_tensors[u_skey] = (out_us, "U8")
                     if gate_arr is not None and gk is not None:
                         out_g = np.zeros((E_tot, u_w, gate_arr.shape[2]), dtype=gate_arr.dtype)
+                        out_gs = (
+                            np.zeros((E_tot, u_w, g_sc_arr.shape[2]), dtype=g_sc_arr.dtype)
+                            if g_sc_arr is not None
+                            else None
+                        )
                         for e in range(E_tot):
                             out_g[e] = _pad_or_slice_rows(gate_arr[e], alive_idx_list[e], u_w)
+                            if out_gs is not None and g_sc_arr is not None:
+                                out_gs[e] = _pad_or_slice_rows(g_sc_arr[e], alive_idx_list[e], u_w)
                         out_tensors[gk] = (out_g, g_dt)
+                        if out_gs is not None and g_skey is not None:
+                            out_tensors[g_skey] = (out_gs, "U8")
                 else:
                     total_i = offsets[-1]
-                    w2t_packed = np.zeros((total_i, hidden_dim), dtype=down_arr.dtype)
-                    w1_packed = np.zeros((total_i, up_arr.shape[2]), dtype=up_arr.dtype) if up_arr is not None else None
-                    w3_packed = np.zeros((total_i, gate_arr.shape[2]), dtype=gate_arr.dtype) if gate_arr is not None else None
-                    for e in range(E_tot):
-                        o0 = offsets[e]
-                        idx = alive_idx_list[e]
-                        if idx.size > 0:
-                            w2t_packed[o0 : o0 + idx.size] = down_arr[e][:, idx].T
-                            if w1_packed is not None and up_arr is not None:
+                    if dt in ("U8", "I8"):
+                        assert d_sc_arr is not None
+                        if hidden_dim % 32 != 0:
+                            raise NotImplementedError(
+                                f"MXFP4 ragged neuron-major packing requires hidden_size multiple of 32 (got {hidden_dim})."
+                            )
+                        w2t_f32 = np.zeros((total_i, hidden_dim), dtype=np.float32)
+                        for e in range(E_tot):
+                            o0 = offsets[e]
+                            idx = alive_idx_list[e]
+                            if idx.size > 0:
+                                f32_e = dequant_mxfp4(down_arr[e], d_sc_arr[e])
+                                w2t_f32[o0 : o0 + idx.size] = f32_e[:, idx].T
+                        w2t_u8, w2t_sc = quant_mxfp4_rows(w2t_f32)
+                        w2t_packed = w2t_u8.view(np.int8) if dt == "I8" else w2t_u8
+                        out_tensors[f"layers.{L}.experts_ragged.down_proj_t"] = (w2t_packed, dt)
+                        out_tensors[f"layers.{L}.experts_ragged.down_proj_t_scale"] = (w2t_sc, "U8")
+                    else:
+                        w2t_packed = np.zeros((total_i, hidden_dim), dtype=down_arr.dtype)
+                        for e in range(E_tot):
+                            o0 = offsets[e]
+                            idx = alive_idx_list[e]
+                            if idx.size > 0:
+                                w2t_packed[o0 : o0 + idx.size] = down_arr[e][:, idx].T
+                        out_tensors[f"layers.{L}.experts_ragged.down_proj_t"] = (w2t_packed, dt)
+
+                    if up_arr is not None:
+                        w1_packed = np.zeros((total_i, up_arr.shape[2]), dtype=up_arr.dtype)
+                        w1_sc = (
+                            np.zeros((total_i, u_sc_arr.shape[2]), dtype=u_sc_arr.dtype)
+                            if u_sc_arr is not None
+                            else None
+                        )
+                        for e in range(E_tot):
+                            o0 = offsets[e]
+                            idx = alive_idx_list[e]
+                            if idx.size > 0:
                                 w1_packed[o0 : o0 + idx.size] = up_arr[e][idx, :]
-                            if w3_packed is not None and gate_arr is not None:
-                                w3_packed[o0 : o0 + idx.size] = gate_arr[e][idx, :]
-                    out_tensors[f"layers.{L}.experts_ragged.down_proj_t"] = (w2t_packed, dt)
-                    if w1_packed is not None:
+                                if w1_sc is not None and u_sc_arr is not None:
+                                    w1_sc[o0 : o0 + idx.size] = u_sc_arr[e][idx, :]
                         out_tensors[f"layers.{L}.experts_ragged.up_proj"] = (w1_packed, u_dt)
-                    if w3_packed is not None:
+                        if w1_sc is not None:
+                            out_tensors[f"layers.{L}.experts_ragged.up_proj_scale"] = (w1_sc, "U8")
+
+                    if gate_arr is not None:
+                        w3_packed = np.zeros((total_i, gate_arr.shape[2]), dtype=gate_arr.dtype)
+                        w3_sc = (
+                            np.zeros((total_i, g_sc_arr.shape[2]), dtype=g_sc_arr.dtype)
+                            if g_sc_arr is not None
+                            else None
+                        )
+                        for e in range(E_tot):
+                            o0 = offsets[e]
+                            idx = alive_idx_list[e]
+                            if idx.size > 0:
+                                w3_packed[o0 : o0 + idx.size] = gate_arr[e][idx, :]
+                                if w3_sc is not None and g_sc_arr is not None:
+                                    w3_sc[o0 : o0 + idx.size] = g_sc_arr[e][idx, :]
                         out_tensors[f"layers.{L}.experts_ragged.gate_proj"] = (w3_packed, g_dt)
+                        if w3_sc is not None:
+                            out_tensors[f"layers.{L}.experts_ragged.gate_proj_scale"] = (w3_sc, "U8")
+
                     out_tensors[f"layers.{L}.experts_ragged.offsets"] = (np.array(offsets, dtype=np.int64), "I64")
                     out_tensors[f"layers.{L}.experts_ragged.widths"] = (np.array(r_widths, dtype=np.int32), "I32")
 

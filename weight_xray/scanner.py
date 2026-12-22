@@ -46,6 +46,7 @@ from .safetensors_io import (
     load_local_safetensors_index,
     parse_safetensors_header,
     read_tensor_slice_raw,
+    resolve_shard_path,
 )
 
 ProgressFn = Callable[[dict[str, Any]], None]
@@ -535,10 +536,10 @@ def scan_target(
             return client.ensure_headers(shards)
         assert local_root is not None
         for sh in sorted(set(shards)):
-            full = str(local_root / sh)
+            full = str(resolve_shard_path(local_root, sh))
             if full not in local_hdr_cache:
                 local_hdr_cache[full] = parse_safetensors_header(full)
-        return {sh: local_hdr_cache[str(local_root / sh)] for sh in set(shards)}
+        return {sh: local_hdr_cache[str(resolve_shard_path(local_root, sh))] for sh in set(shards)}
 
     def fetch_raw_and_info(key: str, hdrs: dict[str, tuple[int, dict[str, Any]]]) -> tuple[bytes, str, tuple[int, ...]]:
         sh = wm[key]
@@ -550,7 +551,7 @@ def scan_target(
         else:
             assert local_root is not None
             s0, s1 = info["data_offsets"]
-            raw = read_tensor_slice_raw(local_root / sh, ds, s0, s1)
+            raw = read_tensor_slice_raw(resolve_shard_path(local_root, sh), ds, s0, s1)
         return raw, info["dtype"], tuple(int(s) for s in info["shape"])
 
     def fetch_slice_raw(
@@ -568,7 +569,7 @@ def scan_target(
         else:
             assert local_root is not None
             s0, _ = info["data_offsets"]
-            raw = read_tensor_slice_raw(local_root / sh, ds, s0 + rel_start, s0 + rel_end)
+            raw = read_tensor_slice_raw(resolve_shard_path(local_root, sh), ds, s0 + rel_start, s0 + rel_end)
         return raw, info["dtype"], tuple(int(s) for s in info["shape"])
 
     def analyze_item_2d(

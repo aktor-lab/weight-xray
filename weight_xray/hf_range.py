@@ -25,6 +25,9 @@ import urllib.request
 
 from . import __version__
 
+MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024
+MAX_HTTP_GET_BYTES = 64 * 1024 * 1024
+
 
 class GatedRepoError(RuntimeError):
     """Raised when a Hugging Face repo is gated or requires authentication (401/403)."""
@@ -158,22 +161,36 @@ class HFRangeClient:
         base = min(30.0, 1.0 * (2 ** attempt))
         return base + random.uniform(0.1, 0.6)
 
-    def http_get(self, url: str, start: int | None = None, end: int | None = None) -> bytes:
+    def http_get(
+        self,
+        url: str,
+        start: int | None = None,
+        end: int | None = None,
+        max_bytes: int = MAX_HTTP_GET_BYTES,
+    ) -> bytes:
         headers = dict(self._headers)
+        expected: int | None = None
         if start is not None and end is not None:
             headers["Range"] = f"bytes={start}-{end}"
+            expected = end - start + 1
         last_exc: Exception | None = None
         for attempt in range(self.retries):
             try:
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    data = resp.read()
-                if start is not None and end is not None:
-                    expected = end - start + 1
+                    if expected is not None:
+                        data = resp.read(expected + 1)
+                    else:
+                        data = resp.read(max_bytes + 1)
+                if expected is not None:
                     if len(data) != expected:
                         raise RuntimeError(
-                            f"Short HTTP range read: got {len(data)} bytes, expected {expected}"
+                            f"Short or oversized HTTP range read: got {len(data)} bytes, expected {expected}"
                         )
+                elif len(data) > max_bytes:
+                    raise ValueError(
+                        f"Non-range HTTP response exceeded {max_bytes} bytes cap: {url}"
+                    )
                 self.tracker.add(len(data))
                 return data
             except urllib.error.HTTPError as exc:
@@ -210,7 +227,11 @@ class HFRangeClient:
             try:
                 req = urllib.request.Request(u, headers=headers)
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    data = resp.read()
+                    data = resp.read(length + 1)
+                if len(data) > length:
+                    raise RuntimeError(
+                        f"Oversized HTTP range prefix read: got >{length} bytes for {filename}"
+                    )
                 self.tracker.add(len(data))
                 return data
             except urllib.error.HTTPError as exc:
@@ -315,6 +336,10 @@ class HFRangeClient:
         u = self.url(shard)
         b0 = self.http_get(u, 0, 7)
         hdr_len = struct.unpack("<Q", b0)[0]
+        if hdr_len > MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(
+                f"Remote safetensors header too large ({hdr_len} bytes > {MAX_SAFETENSORS_HEADER_BYTES}): {shard}"
+            )
         hb = self.http_get(u, 8, 8 + hdr_len - 1)
         val = (8 + hdr_len, json.loads(hb.decode("utf-8")))
         with self._hdr_lock:

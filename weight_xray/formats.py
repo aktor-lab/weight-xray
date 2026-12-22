@@ -31,6 +31,9 @@ E2M1_LUT = np.array(
 
 SUPPORTED_DTYPES = ("BF16", "F16", "F32", "F8_E4M3", "F8_E5M2", "U8", "I8")
 QUANTIZED_PACKED_DTYPES = ("U8", "I8")
+ALLOWED_TRELLIS_DTYPES = frozenset(
+    {"U8", "I8", "U16", "I16", "U32", "I32", "F16", "BF16", "F32", "F8_E4M3", "F8_E5M2"}
+)
 
 
 def ceil_mult(x: int, m: int) -> int:
@@ -176,11 +179,12 @@ def _zero_scale_mask(sc_u8: np.ndarray, scale_dtype: str) -> np.ndarray:
     """
     Identify zero-valued scale blocks.
     - F8_E4M3 / F8_E5M2: +0.0 (0x00) and -0.0 (0x80) -> (u8 & 0x7F) == 0.
-    - UE8M0 / U8: 0x00 is the smallest exponent (2^-127, effectively zero).
+    - UE8M0 / U8: unsigned exponent where 0x00 is the minimum exponent (2^-127)
+      and 0x80 (128) is normal scale 2.0 -> sc_u8 == 0.
     """
     if scale_dtype in ("F8_E4M3", "F8_E5M2"):
         return (sc_u8 & 0x7F) == 0
-    return (sc_u8 & 0x7F) == 0
+    return sc_u8 == 0
 
 
 def analyze_tensor(
@@ -649,6 +653,11 @@ def analyze_trellis_tensor(
     An exact-zero suh entry zeros an entire input channel.
     All-zero trellis tiles indicate dead quantized blocks.
     """
+    if trellis_dtype not in ALLOWED_TRELLIS_DTYPES:
+        raise ValueError(
+            f"Unsupported trellis_dtype '{trellis_dtype}'. "
+            f"Allowed safetensors dtypes: {', '.join(sorted(ALLOWED_TRELLIS_DTYPES))}"
+        )
     shape_t = tuple(int(s) for s in trellis_shape)
     if trellis_dtype in ("U16", "I16"):
         t_u = np.frombuffer(trellis_raw, dtype=np.uint16)

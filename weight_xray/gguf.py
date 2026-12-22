@@ -19,6 +19,13 @@ import numpy as np
 
 from .formats import E2M1_LUT, bf16_u16_to_f32
 from .hf_range import HFRangeClient
+from .safetensors_io import (
+    MAX_GGUF_ARRAY_COUNT,
+    MAX_GGUF_HEADER_BYTES,
+    MAX_GGUF_KV_COUNT,
+    MAX_GGUF_NDIMS,
+    MAX_GGUF_TENSOR_COUNT,
+)
 
 GGML_TYPE_NAMES: dict[int, str] = {
     0: "F32",
@@ -185,6 +192,8 @@ def _read_value(r: _BufferedByteReader, vtype: int) -> Any:
         if len(hdr) != 12:
             raise ValueError("Truncated GGUF array header")
         elem_type, count = struct.unpack("<IQ", hdr)
+        if count > MAX_GGUF_ARRAY_COUNT:
+            raise ValueError(f"Unreasonable GGUF array length: {count}")
         if elem_type in _GGUF_SCALAR_FMT:
             _, sz = _GGUF_SCALAR_FMT[elem_type]
             r.skip(sz * count)
@@ -216,9 +225,15 @@ def parse_gguf_header_from_reader(
     version, tensor_count, kv_count = struct.unpack("<IQQ", hdr)
     if version not in (2, 3):
         raise ValueError(f"Unsupported GGUF version {version}")
+    if kv_count > MAX_GGUF_KV_COUNT:
+        raise ValueError(f"Unreasonable GGUF kv_count: {kv_count}")
+    if tensor_count > MAX_GGUF_TENSOR_COUNT:
+        raise ValueError(f"Unreasonable GGUF tensor_count: {tensor_count}")
 
     metadata: dict[str, Any] = {}
     for _ in range(kv_count):
+        if reader.tell() > MAX_GGUF_HEADER_BYTES:
+            raise ValueError(f"GGUF metadata exceeded {MAX_GGUF_HEADER_BYTES} bytes cap")
         key = _read_str(reader)
         vt_raw = reader.read(4)
         if len(vt_raw) != 4:
@@ -232,11 +247,15 @@ def parse_gguf_header_from_reader(
     type_counts: dict[str, int] = {}
     total_est_bytes = 0
     for _ in range(tensor_count):
+        if reader.tell() > MAX_GGUF_HEADER_BYTES:
+            raise ValueError(f"GGUF header exceeded {MAX_GGUF_HEADER_BYTES} bytes cap")
         tname_str = _read_str(reader)
         nd_raw = reader.read(4)
         if len(nd_raw) != 4:
             raise ValueError("Truncated GGUF tensor ndims")
         ndims = struct.unpack("<I", nd_raw)[0]
+        if ndims > MAX_GGUF_NDIMS:
+            raise ValueError(f"Unreasonable GGUF tensor ndims: {ndims}")
         dims_raw = reader.read(8 * ndims)
         if len(dims_raw) != 8 * ndims:
             raise ValueError("Truncated GGUF tensor dims")

@@ -19,7 +19,7 @@ import numpy as np
 
 from .arch import detect_model_plan
 from .formats import raw_to_f32
-from .safetensors_io import load_local_safetensors_index, read_tensor_raw
+from .safetensors_io import load_local_safetensors_index, read_tensor_raw, resolve_shard_path
 
 
 def _rms_norm(x: np.ndarray, eps: float = 1e-5) -> np.ndarray:
@@ -112,7 +112,7 @@ def verify_pruned_model(
     prun_hdrs: dict[str, tuple[int, dict[str, Any]]] = {}
 
     def read_f32(root: Path, wm: dict[str, str], hdrs: dict[str, Any], key: str) -> np.ndarray:
-        raw, dt, shape = read_tensor_raw(root / wm[key], key, header_cache=hdrs)
+        raw, dt, shape = read_tensor_raw(resolve_shard_path(root, wm[key]), key, header_cache=hdrs)
         return raw_to_f32(raw, dt, shape)
 
     rng = np.random.default_rng(seed)

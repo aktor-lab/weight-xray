@@ -232,7 +232,12 @@ def render_svg(report: dict[str, Any]) -> str:
 
 def render_html(report: dict[str, Any]) -> str:
     """Render a 100% self-contained Polar Studio Light HTML report (zero external CDN)."""
-    data_json = json.dumps(report).replace("</", "<\\/")
+    data_json = (
+        json.dumps(report)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
     title = html_mod.escape(f"weight-xray: {report.get('target', 'report')}")
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -374,6 +379,15 @@ def render_html(report: dict[str, Any]) -> str:
 <script id="wx-data" type="application/json">{data_json}</script>
 <script>
 (function() {{
+  function escHtml(s) {{
+    return String(s ?? "").replace(/[&<>"']/g, ch => ({{
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;"
+    }}[ch]));
+  }}
   const R = JSON.parse(document.getElementById("wx-data").textContent);
   document.getElementById("ver").textContent = R.tool_version || "0.1.0";
   document.getElementById("target").textContent = R.target || "";
@@ -399,12 +413,12 @@ def render_html(report: dict[str, Any]) -> str:
     ["Uniform-128 Saved", (V.uniform_128_gib || 0).toFixed(4) + " GiB", (V.uniform_128_retention_pct || 100).toFixed(1) + "% of unaligned"],
   ];
   document.getElementById("kpis").innerHTML = kpis.map(([l, v, sub]) =>
-    '<div class="kpi"><div class="kpi-label">' + l + '</div><div class="kpi-val">' + v + '</div><div class="kpi-sub">' + sub + '</div></div>'
+    '<div class="kpi"><div class="kpi-label">' + escHtml(l) + '</div><div class="kpi-val">' + escHtml(v) + '</div><div class="kpi-sub">' + escHtml(sub) + '</div></div>'
   ).join("");
 
   const catches = R.honest_catches || [];
   document.getElementById("catches").innerHTML = catches.map(c =>
-    '<div class="catch">' + c.replace(/</g, "&lt;") + '</div>'
+    '<div class="catch">' + escHtml(c) + '</div>'
   ).join("");
 
   const layers = R.per_layer || [];
@@ -422,7 +436,7 @@ def render_html(report: dict[str, Any]) -> str:
         const thr = parseFloat(q.slice(1));
         return !isNaN(thr) && m > thr;
       }}
-      const lbl = ("L" + String(l.layer).padStart(2, "0") + " " + l.dtype).toLowerCase();
+      const lbl = ("L" + String(l.layer).padStart(2, "0") + " " + String(l.dtype ?? "")).toLowerCase();
       return lbl.includes(q.toLowerCase());
     }});
     const maxV = Math.max(0.0001, ...filt.map(l => metricOf(l)[0]));
@@ -430,22 +444,22 @@ def render_html(report: dict[str, Any]) -> str:
       const [v, tag] = metricOf(l);
       const w = v > 0 ? Math.max(1, (v / maxV) * 100) : 0;
       const hot = v > 0 && v >= maxV * 0.7 ? " hot" : "";
-      return '<div class="bar-row"><span>L' + String(l.layer).padStart(2, "0") + (l.escalated ? "*" : "") + '</span>' +
+      return '<div class="bar-row"><span>L' + escHtml(String(l.layer).padStart(2, "0")) + (l.escalated ? "*" : "") + '</span>' +
         '<div class="bar-track"><div class="bar-fill' + hot + '" style="width:' + w.toFixed(1) + '%"></div></div>' +
         '<span style="text-align:right">' + v.toFixed(2) + '%</span>' +
-        '<span style="color:#7A7E88;text-align:right">' + tag + '</span></div>';
+        '<span style="color:#7A7E88;text-align:right">' + escHtml(tag) + '</span></div>';
     }}).join("") || '<div class="meta">No matching layers.</div>';
 
     document.getElementById("tbody").innerHTML = filt.map(l => {{
       const nz = l.near_zero ? (l.near_zero.rms_lt_thresh_pct ?? l.near_zero.rms_lt_1e4_pct ?? 0).toFixed(4) + "%" : "n/a";
-      return '<tr><td>L' + String(l.layer).padStart(2, "0") + (l.escalated ? "*" : "") + '</td>' +
-        '<td>' + l.dtype + '</td>' +
-        '<td>' + l.sampled_experts + '/' + l.total_experts + '</td>' +
+      return '<tr><td>L' + escHtml(String(l.layer).padStart(2, "0")) + (l.escalated ? "*" : "") + '</td>' +
+        '<td>' + escHtml(l.dtype) + '</td>' +
+        '<td>' + escHtml(l.sampled_experts) + '/' + escHtml(l.total_experts) + '</td>' +
         '<td>' + (l.dead_neuron_pct || 0).toFixed(4) + '%</td>' +
         '<td>' + (l.effective_dead_neuron_pct || 0).toFixed(4) + '%</td>' +
-        '<td>' + nz + '</td>' +
+        '<td>' + escHtml(nz) + '</td>' +
         '<td>' + (l.zero_elem_pct || 0).toFixed(4) + '%</td>' +
-        '<td>' + (l.min_alive ?? "-") + '-' + (l.max_alive ?? "-") + '</td></tr>';
+        '<td>' + escHtml(l.min_alive ?? "-") + '-' + escHtml(l.max_alive ?? "-") + '</td></tr>';
     }}).join("");
   }}
   renderLayers("");

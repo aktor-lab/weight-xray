@@ -85,6 +85,41 @@ def test_nvfp4_zero_scale_effective_dead():
     assert r["scale_stats"]["zero_scale_blocks"] == 2
 
 
+def test_mxfp4_ue8m0_scale_0x80_alive_and_0x00_zero():
+    # Live MXFP4 nibbles (0x11 -> E2M1 0.5), 2 rows x 64 logical cols (32 bytes, 2 UE8M0 blocks/row)
+    w = np.full((2, 32), 0x11, dtype=np.uint8)
+
+    # Case 1: UE8M0 0x80 (128 -> 2^(128-127) = 2.0) is completely alive, NOT -0.0
+    s_alive = np.full((2, 2), 0x80, dtype=np.uint8)
+    r_alive = analyze_tensor(
+        w.tobytes(),
+        "U8",
+        w.shape,
+        out_axis=0,
+        scale_raw=s_alive.tobytes(),
+        scale_dtype="U8",
+        scale_shape=s_alive.shape,
+    )
+    assert r_alive["dead_neurons"] == 0
+    assert r_alive["effective_dead_neurons"] == 0
+    assert r_alive["scale_stats"]["zero_scale_blocks"] == 0
+
+    # Case 2: UE8M0 0x00 is flagged zero-scale while 0x80 stays alive
+    s_mixed = np.array([[0x00, 0x80], [0x00, 0x80]], dtype=np.uint8)
+    r_mixed = analyze_tensor(
+        w.tobytes(),
+        "U8",
+        w.shape,
+        out_axis=0,
+        scale_raw=s_mixed.tobytes(),
+        scale_dtype="U8",
+        scale_shape=s_mixed.shape,
+    )
+    assert r_mixed["dead_neurons"] == 0
+    assert r_mixed["effective_dead_neurons"] == 32
+    assert r_mixed["scale_stats"]["zero_scale_blocks"] == 2
+
+
 def test_near_zero_relu2_and_paired_overlap():
     rng = np.random.default_rng(7)
     # 16 hidden x 32 inter; columns 0..7 are near-zero (1e-16)
@@ -459,6 +494,178 @@ def test_html_svg_and_web_ui_smoke(tmp_path: Path):
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
             spa = r.read().decode("utf-8")
             assert "Dead-Weight Scanner" in spa
+            assert "function escHtml(" in spa
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_trellis_dtype_validation_and_report_html_xss():
+    from weight_xray.formats import analyze_trellis_tensor
+
+    with pytest.raises(ValueError, match="Unsupported trellis_dtype"):
+        analyze_trellis_tensor(
+            bytes(64),
+            '<img src=x onerror="alert(1)">',
+            (2, 16),
+        )
+
+    malicious_report = {
+        "tool_version": "0.2.0",
+        "target": '<script>alert("t")</script>',
+        "arch_family": "mistral",
+        "kind": "trellis",
+        "mode": "quick",
+        "coverage": "sampled",
+        "source": "hf_http_range",
+        "elapsed_sec": 0.1,
+        "summary": {"dead_neurons": 0, "neurons": 16, "zero_elem_pct": 0.0, "neg_zero_share_pct": 0.0},
+        "unbiased": {"dead_neuron_pct": 0.0, "effective_dead_neuron_pct": 0.0, "near_zero_rms_pct": None},
+        "savings": {"ragged_128_gib": 0.0, "uniform_128_gib": 0.0},
+        "honest_catches": ['<img src=x onerror="alert(2)"> & \'quote\''],
+        "per_layer": [
+            {
+                "layer": 0,
+                "dtype": '<img src=x onerror=alert(3)>',
+                "sampled_experts": 1,
+                "total_experts": 1,
+                "dead_neuron_pct": 0.0,
+                "effective_dead_neuron_pct": 0.0,
+                "zero_elem_pct": 0.0,
+                "min_alive": 16,
+                "max_alive": 16,
+            }
+        ],
+    }
+    html = render_html(malicious_report)
+    assert "<img src=x" not in html
+    assert "<script>alert(" not in html
+    assert "function escHtml(" in html
+    assert "escHtml(l.dtype)" in html
+    assert "escHtml(c)" in html
+
+
+def test_mxfp4_allow_reblock_pruning_and_nvfp4_not_implemented(tmp_path: Path):
+    from weight_xray.formats import dequant_mxfp4, quant_mxfp4_rows
+    from weight_xray.safetensors_io import read_tensor_numpy
+
+    # Build a synthetic MXFP4 MoE with surviving neurons in the UPPER half (indices >= 64)
+    # to catch any packed-vs-unpacked axis indexing bugs.
+    src = tmp_path / "mxfp4_moe"
+    src.mkdir()
+    (src / "config.json").write_text(
+        json.dumps({"model_type": "mistral", "hidden_size": 32, "moe_intermediate_size": 128}),
+        encoding="utf-8",
+    )
+    rng = np.random.default_rng(42)
+    tensors = {}
+    orig_down_f32 = {}
+    orig_up_f32 = {}
+    # E0: 32 alive in upper half [96:128]; E1: 64 alive in [0:32] and [96:128]
+    alive_slices = {
+        0: list(range(96, 128)),
+        1: list(range(0, 32)) + list(range(96, 128)),
+    }
+    for e, alive_cols in alive_slices.items():
+        d_f32 = np.zeros((32, 128), dtype=np.float32)
+        d_f32[:, alive_cols] = rng.standard_normal((32, len(alive_cols))).astype(np.float32) * 0.5
+        u_f32 = rng.standard_normal((128, 32)).astype(np.float32) * 0.5
+        d_u8, d_sc = quant_mxfp4_rows(d_f32)
+        u_u8, u_sc = quant_mxfp4_rows(u_f32)
+        orig_down_f32[e] = dequant_mxfp4(d_u8, d_sc)
+        orig_up_f32[e] = dequant_mxfp4(u_u8, u_sc)
+        tensors[f"layers.0.block_sparse_moe.experts.{e}.w2.weight"] = (d_u8, "U8")
+        tensors[f"layers.0.block_sparse_moe.experts.{e}.w2.weight_scale"] = (d_sc, "U8")
+        tensors[f"layers.0.block_sparse_moe.experts.{e}.w1.weight"] = (u_u8, "U8")
+        tensors[f"layers.0.block_sparse_moe.experts.{e}.w1.weight_scale"] = (u_sc, "U8")
+    write_safetensors_file(src / "model.safetensors", tensors)
+
+    # Without --allow-reblock: must refuse
+    with pytest.raises(ValueError, match="allow-reblock"):
+        prune_model(src, tmp_path / "refused", layout="uniform", align=32, allow_reblock=False)
+
+    # With --allow-reblock (uniform, align=32): must succeed with aligned shapes and parity
+    uni_out = tmp_path / "mxfp4_uni"
+    rec = prune_model(src, uni_out, layout="uniform", align=32, allow_reblock=True)
+    assert rec["layers"][0]["uniform_width"] == 64
+    shard = uni_out / "model-00001-of-00001.safetensors"
+    x = rng.standard_normal((4, 32)).astype(np.float32)
+    for e in (0, 1):
+        pw, pdt = read_tensor_numpy(shard, f"layers.0.block_sparse_moe.experts.{e}.w2.weight")
+        ps, psdt = read_tensor_numpy(shard, f"layers.0.block_sparse_moe.experts.{e}.w2.weight_scale")
+        uw, udt = read_tensor_numpy(shard, f"layers.0.block_sparse_moe.experts.{e}.w1.weight")
+        us, usdt = read_tensor_numpy(shard, f"layers.0.block_sparse_moe.experts.{e}.w1.weight_scale")
+        assert pdt == "U8" and psdt == "U8" and udt == "U8" and usdt == "U8"
+        assert pw.shape == (32, 32)
+        assert ps.shape == (32, 2)
+        assert uw.shape == (64, 16)
+        assert us.shape == (64, 1)
+
+        d_prun = dequant_mxfp4(pw, ps)
+        u_prun = dequant_mxfp4(uw, us)
+        y_orig = np.square(np.maximum(0.0, x @ orig_up_f32[e].T)) @ orig_down_f32[e].T
+        y_prun = np.square(np.maximum(0.0, x @ u_prun.T)) @ d_prun.T
+        assert np.allclose(y_orig, y_prun, atol=1e-5)
+
+    # With --allow-reblock (ragged, align=32): must write packed weights + scales cleanly
+    rag_out = tmp_path / "mxfp4_rag"
+    prune_model(src, rag_out, layout="ragged", align=32, allow_reblock=True)
+    rag_shard = rag_out / "model-00001-of-00001.safetensors"
+    w2t, _ = read_tensor_numpy(rag_shard, "layers.0.experts_ragged.down_proj_t")
+    w2ts, _ = read_tensor_numpy(rag_shard, "layers.0.experts_ragged.down_proj_t_scale")
+    assert w2t.shape == (96, 16)
+    assert w2ts.shape == (96, 1)
+
+    # NVFP4 (F8_E4M3 scales) with --allow-reblock must raise NotImplementedError
+    nv_src = tmp_path / "nvfp4_src"
+    nv_src.mkdir()
+    w = np.full((16, 32), 0x11, dtype=np.uint8)
+    s_fp8 = np.full((16, 4), 0x38, dtype=np.uint8)
+    write_safetensors_file(
+        nv_src / "model.safetensors",
+        {
+            "layers.0.mlp.down_proj.weight": (w, "U8"),
+            "layers.0.mlp.down_proj.weight_scale": (s_fp8, "F8_E4M3"),
+        },
+    )
+    with pytest.raises(NotImplementedError, match="OCP MXFP4"):
+        prune_model(nv_src, tmp_path / "nv_out", layout="uniform", align=32, allow_reblock=True)
+
+
+def test_p1_safety_caps_and_path_traversal(tmp_path: Path):
+    from weight_xray.safetensors_io import load_local_safetensors_index, parse_safetensors_header
+
+    # 1. Oversized safetensors hdr_len (> 256 MiB) must raise ValueError
+    bad_st = tmp_path / "huge_hdr.safetensors"
+    bad_st.write_bytes(struct.pack("<Q", 512 * 1024 * 1024))
+    with pytest.raises(ValueError, match="header too large"):
+        parse_safetensors_header(bad_st)
+
+    # 2. Local weight_map path traversal must raise ValueError
+    trav_dir = tmp_path / "trav_model"
+    trav_dir.mkdir()
+    (trav_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"layers.0.mlp.down_proj.weight": "../escape.safetensors"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsafe shard path"):
+        load_local_safetensors_index(trav_dir)
+
+    # 3. Negative Content-Length on web_ui POST /api/scan is clamped safely (HTTP 400)
+    srv = create_server(host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/scan",
+            data=b"",
+            headers={"Content-Type": "application/json", "Content-Length": "-5"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc_info.value.code == 400
     finally:
         srv.shutdown()
         srv.server_close()

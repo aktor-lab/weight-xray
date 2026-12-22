@@ -15,6 +15,13 @@ from typing import Any
 
 import numpy as np
 
+MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024
+MAX_GGUF_HEADER_BYTES = 256 * 1024 * 1024
+MAX_GGUF_KV_COUNT = 1_000_000
+MAX_GGUF_TENSOR_COUNT = 1_000_000
+MAX_GGUF_NDIMS = 16
+MAX_GGUF_ARRAY_COUNT = 10_000_000
+
 # Map safetensors dtype string -> numpy dtype for raw byte storage
 _SAFETENSORS_TO_NP: dict[str, np.dtype] = {
     "F32": np.dtype("<f4"),
@@ -97,6 +104,15 @@ _GGML_BLOCK_INFO: dict[str, tuple[int, int]] = {
 }
 
 
+def resolve_shard_path(root: Path, shard: str) -> Path:
+    """Resolve a shard filename from a local weight_map and verify it stays inside root."""
+    root_res = root.resolve()
+    cand = (root_res / shard).resolve()
+    if not cand.is_relative_to(root_res):
+        raise ValueError(f"Unsafe shard path escapes model directory: {shard!r}")
+    return cand
+
+
 def parse_safetensors_header(path: str | Path) -> tuple[int, dict[str, Any]]:
     """Parse header length + JSON metadata from a local .safetensors file."""
     with open(path, "rb") as f:
@@ -104,6 +120,10 @@ def parse_safetensors_header(path: str | Path) -> tuple[int, dict[str, Any]]:
         if len(hdr_bytes) != 8:
             raise ValueError(f"Invalid safetensors file (too short): {path}")
         hdr_len = struct.unpack("<Q", hdr_bytes)[0]
+        if hdr_len > MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(
+                f"Safetensors header too large ({hdr_len} bytes > {MAX_SAFETENSORS_HEADER_BYTES}): {path}"
+            )
         meta_bytes = f.read(hdr_len)
         if len(meta_bytes) != hdr_len:
             raise ValueError(f"Truncated safetensors header in {path}")
@@ -191,6 +211,8 @@ def load_local_safetensors_index(target: str | Path) -> tuple[Path, dict[str, st
         if idx_path.exists():
             idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
             wm = idx_data.get("weight_map", {})
+            for sh in sorted(set(wm.values())):
+                resolve_shard_path(p, sh)
             return p, wm, cfg
 
     # Fallback: discover all .safetensors files in directory
@@ -305,6 +327,8 @@ def _skip_gguf_value(f, vtype: int) -> Any:
         if len(meta) != 12:
             raise ValueError("Truncated GGUF array header")
         elem_type, count = struct.unpack("<IQ", meta)
+        if count > MAX_GGUF_ARRAY_COUNT:
+            raise ValueError(f"Unreasonable GGUF array length: {count}")
         if elem_type in fmt_map:
             _, sz = fmt_map[elem_type]
             f.seek(sz * count, 1)
@@ -332,9 +356,15 @@ def inspect_gguf(path: str | Path) -> dict[str, Any]:
         version, tensor_count, kv_count = struct.unpack("<IQQ", hdr)
         if version not in (2, 3):
             raise ValueError(f"Unsupported GGUF version {version}")
+        if kv_count > MAX_GGUF_KV_COUNT:
+            raise ValueError(f"Unreasonable GGUF kv_count: {kv_count}")
+        if tensor_count > MAX_GGUF_TENSOR_COUNT:
+            raise ValueError(f"Unreasonable GGUF tensor_count: {tensor_count}")
 
         metadata: dict[str, Any] = {}
         for _ in range(kv_count):
+            if f.tell() > MAX_GGUF_HEADER_BYTES:
+                raise ValueError(f"GGUF metadata exceeded {MAX_GGUF_HEADER_BYTES} bytes cap")
             key = _read_gguf_string(f)
             vt_raw = f.read(4)
             if len(vt_raw) != 4:
@@ -348,11 +378,15 @@ def inspect_gguf(path: str | Path) -> dict[str, Any]:
         type_counts: dict[str, int] = {}
         total_est_bytes = 0
         for _ in range(tensor_count):
+            if f.tell() > MAX_GGUF_HEADER_BYTES:
+                raise ValueError(f"GGUF header exceeded {MAX_GGUF_HEADER_BYTES} bytes cap")
             name = _read_gguf_string(f)
             nd_raw = f.read(4)
             if len(nd_raw) != 4:
                 raise ValueError("Truncated GGUF tensor ndims")
             ndims = struct.unpack("<I", nd_raw)[0]
+            if ndims > MAX_GGUF_NDIMS:
+                raise ValueError(f"Unreasonable GGUF tensor ndims: {ndims}")
             dims_raw = f.read(8 * ndims)
             if len(dims_raw) != 8 * ndims:
                 raise ValueError("Truncated GGUF tensor dims")

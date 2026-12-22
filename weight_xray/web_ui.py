@@ -162,6 +162,16 @@ async function pollStatus() {{
   }}
 }}
 
+function escHtml(s) {{
+  return String(s ?? "").replace(/[&<>"']/g, ch => ({{
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  }}[ch]));
+}}
+
 function renderReport(R) {{
   document.getElementById("results").style.display = "block";
   const U = R.unbiased || {{}};
@@ -174,7 +184,7 @@ function renderReport(R) {{
     ["Uniform-128 Saved", (V.uniform_128_gib || 0).toFixed(4) + " GiB"],
   ];
   document.getElementById("kpis").innerHTML = kpis.map(([l, v]) =>
-    '<div class="kpi"><div class="kpi-label">' + l + '</div><div class="kpi-val">' + v + '</div></div>'
+    '<div class="kpi"><div class="kpi-label">' + escHtml(l) + '</div><div class="kpi-val">' + escHtml(v) + '</div></div>'
   ).join("");
   const layers = R.per_layer || [];
   function m(l) {{
@@ -187,12 +197,12 @@ function renderReport(R) {{
     const v = m(l);
     const w = v > 0 ? Math.max(1, (v / maxV) * 100) : 0;
     const hot = v > 0 && v >= maxV * 0.7 ? " hot" : "";
-    return '<div class="bar-row"><span>L' + String(l.layer).padStart(2, "0") + '</span>' +
+    return '<div class="bar-row"><span>L' + escHtml(String(l.layer).padStart(2, "0")) + '</span>' +
       '<div class="bar-track"><div class="bar-fill' + hot + '" style="width:' + w.toFixed(1) + '%"></div></div>' +
       '<span style="text-align:right">' + v.toFixed(2) + '%</span></div>';
   }}).join("");
   document.getElementById("catches").innerHTML = (R.honest_catches || []).map(c =>
-    '<div class="catch">' + c.replace(/</g, "&lt;") + '</div>'
+    '<div class="catch">' + escHtml(c) + '</div>'
   ).join("");
 }}
 </script>
@@ -326,8 +336,11 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
             if path != "/api/scan":
                 self._send_json({"error": "Not found"}, code=404)
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(min(length, 65536))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(max(0, min(length, 65536)))
             try:
                 body = json.loads(raw.decode("utf-8"))
             except json.JSONDecodeError:
