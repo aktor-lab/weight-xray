@@ -184,10 +184,11 @@ class HFRangeClient:
         workers: int = 8,
         timeout: int = 60,
         retries: int = 5,
+        tracker: ByteTracker | None = None,
     ) -> None:
         self.repo_id = repo_id.strip()
         self.revision = revision
-        self.tracker = ByteTracker(cap_bytes)
+        self.tracker = tracker if tracker is not None else ByteTracker(cap_bytes)
         self.workers = max(1, int(workers))
         self.timeout = timeout
         self.retries = max(1, int(retries))

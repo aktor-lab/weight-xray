@@ -4,6 +4,7 @@ Zero-friction CLI entry point for weight-xray.
 Subcommands:
   - health  7-scan deterministic forensic health suite emitting health_summary.json & HEALTH_REPORT.md
   - audit   1-command forensic audit emitting summary.json, REPORT.md, report.html, dot_matrix.svg/.png
+  - diff    Compare base vs candidate models (HF HTTP Range or local) under a shared byte budget
   - scan    Scan a Hugging Face repo ID (HTTP Range), local safetensors dir/file, or .gguf
   - doctor  Check environment, optional dependencies, and HF auth status (no token leaked)
   - prune   Lossless / near-lossless neuron compaction (uniform or ragged) with format-alignment guards
@@ -17,12 +18,19 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import platform
 import sys
 from typing import Any
 
 from . import __version__
+from .diff import (
+    diff_targets,
+    evaluate_diff_regression,
+    format_diff_terminal,
+    render_diff_markdown,
+)
 from .dot_matrix import render_dot_matrix_png, render_dot_matrix_svg
 from .formats import NOT_MEASURABLE, fmt_pct
 from .health import render_health_markdown, run_health_suite
@@ -32,6 +40,73 @@ from .render import format_terminal_report, render_html, render_svg
 from .scanner import scan_target
 from .verifier import verify_pruned_model
 from .web_ui import run_ui
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_GATE_FAILED = 2
+
+
+def _validate_non_negative_threshold(flag_name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{flag_name} must be a non-negative finite number, got {value!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{flag_name} must be a non-negative finite number, got {value!r}")
+    return val
+
+
+def _evaluate_dead_policy_gate(
+    *,
+    exact_dead_pct: float | None,
+    effective_dead_pct: float | None,
+    near_zero_pct: float | None,
+    dead_measurable: bool,
+    fail_on_dead: float | None,
+    fail_on_near_zero: float | None,
+    strict_measurable: bool,
+) -> tuple[bool, bool, str]:
+    """
+    Evaluate --fail-on-dead, --fail-on-near-zero, and --strict-measurable gates.
+    Returns (gate_requested, passed, verdict_line).
+    """
+    gate_requested = (
+        fail_on_dead is not None
+        or fail_on_near_zero is not None
+        or bool(strict_measurable)
+    )
+    if not gate_requested:
+        return False, True, ""
+
+    reasons: list[str] = []
+    if strict_measurable and (not dead_measurable or exact_dead_pct is None or effective_dead_pct is None):
+        reasons.append(f"dead neurons are {NOT_MEASURABLE} (--strict-measurable)")
+    if fail_on_dead is not None and dead_measurable:
+        if exact_dead_pct is not None and float(exact_dead_pct) > fail_on_dead:
+            reasons.append(f"exact dead {float(exact_dead_pct):.4f}% > {fail_on_dead:.4f}%")
+        if effective_dead_pct is not None and float(effective_dead_pct) > fail_on_dead:
+            reasons.append(f"effective dead {float(effective_dead_pct):.4f}% > {fail_on_dead:.4f}%")
+    if fail_on_near_zero is not None and near_zero_pct is not None:
+        if float(near_zero_pct) > fail_on_near_zero:
+            reasons.append(f"near-zero {float(near_zero_pct):.4f}% > {fail_on_near_zero:.4f}%")
+
+    if reasons:
+        return True, False, f"gate: FAIL ({'; '.join(reasons)})"
+
+    checks_desc: list[str] = []
+    if fail_on_dead is not None:
+        if dead_measurable and effective_dead_pct is not None:
+            checks_desc.append(f"dead {float(effective_dead_pct):.4f}% <= {fail_on_dead:.4f}%")
+        else:
+            checks_desc.append(f"dead {NOT_MEASURABLE} (not gated without --strict-measurable)")
+    if fail_on_near_zero is not None:
+        nz_s = f"{float(near_zero_pct):.4f}%" if near_zero_pct is not None else "n/a"
+        checks_desc.append(f"near-zero {nz_s} <= {fail_on_near_zero:.4f}%")
+    if strict_measurable:
+        checks_desc.append("measurable=yes")
+    return True, True, f"gate: PASS ({', '.join(checks_desc)})"
 
 
 def _round_or_none(value: Any) -> float | None:
@@ -327,6 +402,7 @@ def _format_audit_stdout(summary: dict[str, Any], out_dir: Path, png_ok: bool) -
 
 
 def _cmd_health(args: argparse.Namespace) -> int:
+    fail_on = getattr(args, "fail_on", None)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     rep = run_health_suite(
@@ -350,10 +426,32 @@ def _cmd_health(args: argparse.Namespace) -> int:
         )
     else:
         print(_format_health_stdout(rep, out_dir))
-    return 0
+
+    if fail_on is not None:
+        if rep.get("status") != "ok":
+            print(f"gate: ERROR (health status={rep.get('status')}: {rep.get('error') or 'unavailable'})")
+            return EXIT_ERROR
+        overall = str(rep.get("overall_status", "SKIP"))
+        triggered = (fail_on == "fail" and overall == "FAIL") or (
+            fail_on == "warn" and overall in ("WARN", "FAIL")
+        )
+        if triggered:
+            print(f"gate: FAIL (overall_status={overall} triggered --fail-on {fail_on})")
+            return EXIT_GATE_FAILED
+        print(f"gate: PASS (overall_status={overall} passed --fail-on {fail_on})")
+    return EXIT_OK
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
+    fail_on_dead = _validate_non_negative_threshold("--fail-on-dead", getattr(args, "fail_on_dead", None))
+    fail_on_near_zero = _validate_non_negative_threshold(
+        "--fail-on-near-zero", getattr(args, "fail_on_near_zero", None)
+    )
+    strict_measurable = bool(getattr(args, "strict_measurable", False))
+    gate_requested = (
+        fail_on_dead is not None or fail_on_near_zero is not None or strict_measurable
+    )
+
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     status = "ok"
@@ -466,7 +564,80 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         )
     else:
         print(_format_audit_stdout(summary, out_dir, png_ok))
-    return 0
+
+    if gate_requested:
+        if status != "ok":
+            print(f"gate: ERROR (audit status={status}: {error_msg or 'unavailable'})")
+            return EXIT_ERROR
+        _, passed, verdict = _evaluate_dead_policy_gate(
+            exact_dead_pct=summary.get("exact_dead_pct"),
+            effective_dead_pct=summary.get("effective_dead_pct"),
+            near_zero_pct=summary.get("near_zero_pct"),
+            dead_measurable=bool(summary.get("dead_neurons_measurable")),
+            fail_on_dead=fail_on_dead,
+            fail_on_near_zero=fail_on_near_zero,
+            strict_measurable=strict_measurable,
+        )
+        print(verdict)
+        return EXIT_OK if passed else EXIT_GATE_FAILED
+    return EXIT_OK
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    max_dead_delta = _validate_non_negative_threshold(
+        "--max-dead-delta", getattr(args, "max_dead_delta", 0.0)
+    )
+    assert max_dead_delta is not None
+    fail_on = getattr(args, "fail_on", None)
+
+    out_dir = Path(args.out) if args.out else None
+    rep = diff_targets(
+        base=args.base,
+        candidate=args.candidate,
+        mode=args.mode,
+        max_gb=args.max_gb,
+        workers=args.workers,
+        skip_health=bool(args.skip_health),
+        rms_thresh=args.rms_thresh,
+        dtype=args.dtype,
+        base_revision=args.base_revision,
+        candidate_revision=args.candidate_revision,
+    )
+
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "diff_summary.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        (out_dir / "DIFF_REPORT.md").write_text(render_diff_markdown(rep), encoding="utf-8")
+
+    status = str(rep.get("status", "ok"))
+    if getattr(args, "quiet", False):
+        m = rep.get("metrics") or {}
+        eff_d = (m.get("effective_dead_pct") or {}).get("delta")
+        nz_d = (m.get("near_zero_pct") or {}).get("delta")
+        both_m = bool(m.get("dead_neurons_measurable"))
+        eff_s = f"{float(eff_d):+.4f}pp" if eff_d is not None else (NOT_MEASURABLE if not both_m else "n/a")
+        nz_s = f"{float(nz_d):+.4f}pp" if nz_d is not None else "n/a"
+        h_tr = (rep.get("health") or {}).get("overall_transition") or "skipped"
+        net_mb = float((rep.get("network") or {}).get("total_mb", 0.0))
+        print(
+            f"weight-xray diff [{status.upper()}] {args.base} -> {args.candidate} "
+            f"(eff_dead_delta={eff_s}, nz_delta={nz_s}, health={h_tr}, net={net_mb:.2f}MB)"
+        )
+    else:
+        print(format_diff_terminal(rep, out_dir=out_dir))
+
+    if status != "ok":
+        if fail_on is not None:
+            print(f"gate: ERROR (diff status={status}: {rep.get('error') or 'unavailable'})")
+        return EXIT_ERROR
+
+    if fail_on == "regression":
+        passed, reasons = evaluate_diff_regression(rep, max_dead_delta=max_dead_delta)
+        if not passed:
+            print(f"gate: FAIL ({'; '.join(reasons)})")
+            return EXIT_GATE_FAILED
+        print(f"gate: PASS (no health regressions; dead/near-zero deltas <= {max_dead_delta:.4f} pp)")
+    return EXIT_OK
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
@@ -496,6 +667,12 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
+    fail_on_dead = _validate_non_negative_threshold("--fail-on-dead", getattr(args, "fail_on_dead", None))
+    fail_on_near_zero = _validate_non_negative_threshold(
+        "--fail-on-near-zero", getattr(args, "fail_on_near_zero", None)
+    )
+    strict_measurable = bool(getattr(args, "strict_measurable", False))
+
     rep = scan_target(
         target=args.target,
         mode=args.mode,
@@ -526,7 +703,25 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(render_dot_matrix_svg(rep), encoding="utf-8")
         print(f"Wrote DOT:  {p}")
-    return 0
+
+    u = rep.get("unbiased") or {}
+    exact_d = _round_or_none(u.get("dead_neuron_pct"))
+    eff_d = _round_or_none(u.get("effective_dead_neuron_pct"))
+    nz_d = _round_or_none(u.get("near_zero_rms_pct"))
+    dead_m = bool(rep.get("dead_neurons_measurable", True)) and exact_d is not None and eff_d is not None
+    gate_req, passed, verdict = _evaluate_dead_policy_gate(
+        exact_dead_pct=exact_d,
+        effective_dead_pct=eff_d,
+        near_zero_pct=nz_d,
+        dead_measurable=dead_m,
+        fail_on_dead=fail_on_dead,
+        fail_on_near_zero=fail_on_near_zero,
+        strict_measurable=strict_measurable,
+    )
+    if gate_req:
+        print(verdict)
+        return EXIT_OK if passed else EXIT_GATE_FAILED
+    return EXIT_OK
 
 
 def _cmd_prune(args: argparse.Namespace) -> int:
@@ -628,8 +823,9 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  weight-xray doctor\n"
-            "  weight-xray health mistralai/Mixtral-8x7B-v0.1 --out ./health-out --mode quick --max-gb 0.5\n"
-            "  weight-xray audit mistralai/Mistral-7B-Instruct-v0.3 --out ./audit-out\n"
+            "  weight-xray health mistralai/Mixtral-8x7B-v0.1 --out ./health-out --mode quick --max-gb 0.5 --fail-on fail\n"
+            "  weight-xray audit mistralai/Mistral-7B-Instruct-v0.3 --out ./audit-out --fail-on-dead 1.0\n"
+            "  weight-xray diff ./base ./candidate --out ./diff-out --fail-on regression\n"
             "  weight-xray scan ./model.gguf --mode quick\n"
             "  weight-xray prune ./model --out ./model-pruned --layout uniform --target-format nvfp4 --align 16 --dry-run\n"
             "  weight-xray verify ./model ./model-pruned --samples 32\n"
@@ -651,6 +847,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_health.add_argument("--workers", type=int, default=8)
     sp_health.add_argument("--revision", default="main", help="HF repo branch/tag")
     sp_health.add_argument("-q", "--quiet", action="store_true", help="Compact 1-line stdout summary for scripts/CI")
+    sp_health.add_argument(
+        "--fail-on",
+        choices=("fail", "warn"),
+        default=None,
+        help="CI exit code gate: exit 2 on FAIL (--fail-on fail) or WARN/FAIL (--fail-on warn)",
+    )
     sp_health.set_defaults(func=_cmd_health)
 
     sp_audit = sub.add_parser("audit", help="1-command audit emitting summary.json, REPORT.md, report.html, dot_matrix.svg/.png")
@@ -663,7 +865,63 @@ def build_parser() -> argparse.ArgumentParser:
     sp_audit.add_argument("--workers", type=int, default=8)
     sp_audit.add_argument("--revision", default="main", help="HF repo branch/tag (e.g. EXL3 quant branches)")
     sp_audit.add_argument("-q", "--quiet", action="store_true", help="Compact 1-line stdout summary for scripts/CI")
+    sp_audit.add_argument(
+        "--fail-on-dead",
+        type=float,
+        default=None,
+        help="CI exit code gate: exit 2 if exact or effective dead neuron %% exceeds threshold",
+    )
+    sp_audit.add_argument(
+        "--fail-on-near-zero",
+        type=float,
+        default=None,
+        help="CI exit code gate: exit 2 if near-zero (rms < thresh) %% exceeds threshold",
+    )
+    sp_audit.add_argument(
+        "--strict-measurable",
+        action="store_true",
+        help="CI exit code gate: exit 2 if dead neurons are NOT_MEASURABLE (e.g. EXL3/FITQ)",
+    )
     sp_audit.set_defaults(func=_cmd_audit)
+
+    sp_diff = sub.add_parser(
+        "diff",
+        help="Compare base vs candidate models (HF HTTP Range or local) under a shared byte budget",
+    )
+    sp_diff.add_argument("base", help="Base HF repo ID (org/name) or local checkpoint path")
+    sp_diff.add_argument("candidate", help="Candidate HF repo ID (org/name) or local checkpoint path")
+    sp_diff.add_argument("--out", default=None, help="Optional output directory for diff_summary.json & DIFF_REPORT.md")
+    sp_diff.add_argument("--mode", choices=("quick", "deep"), default="quick")
+    sp_diff.add_argument("--dtype", choices=("auto", "bf16", "f16", "f32", "fp8", "mxfp4", "nvfp4"), default="auto")
+    sp_diff.add_argument("--rms-thresh", type=float, default=1e-4)
+    sp_diff.add_argument(
+        "--max-gb",
+        type=float,
+        default=0.5,
+        help="Shared network byte budget in GiB across both base and candidate (default: 0.5)",
+    )
+    sp_diff.add_argument("--workers", type=int, default=8)
+    sp_diff.add_argument("--base-revision", default="main", help="HF branch/tag for base repo")
+    sp_diff.add_argument("--candidate-revision", default="main", help="HF branch/tag for candidate repo")
+    sp_diff.add_argument("-q", "--quiet", action="store_true", help="Compact 1-line stdout summary for scripts/CI")
+    sp_diff.add_argument(
+        "--skip-health",
+        action="store_true",
+        help="Skip 7-scan health suite for faster dead-weight + header-only VRAM diff",
+    )
+    sp_diff.add_argument(
+        "--fail-on",
+        choices=("regression",),
+        default=None,
+        help="CI exit code gate: exit 2 on health status regression or dead/near-zero delta > --max-dead-delta",
+    )
+    sp_diff.add_argument(
+        "--max-dead-delta",
+        type=float,
+        default=0.0,
+        help="Allowed dead/near-zero percentage-point increase before --fail-on regression triggers (default: 0.0)",
+    )
+    sp_diff.set_defaults(func=_cmd_diff)
 
     sp_doc = sub.add_parser("doctor", help="Check Python, optional Pillow/torch/safetensors, and HF_TOKEN presence")
     sp_doc.set_defaults(func=_cmd_doctor)
@@ -680,6 +938,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp_scan.add_argument("--html", help="Write Polar Studio Light HTML report to path")
     sp_scan.add_argument("--svg", help="Write Polar Studio Light SVG summary card to path")
     sp_scan.add_argument("--dot-matrix", help="Write Polar Studio Light 2D dot-matrix SVG to path")
+    sp_scan.add_argument(
+        "--fail-on-dead",
+        type=float,
+        default=None,
+        help="CI exit code gate: exit 2 if exact or effective dead neuron %% exceeds threshold",
+    )
+    sp_scan.add_argument(
+        "--fail-on-near-zero",
+        type=float,
+        default=None,
+        help="CI exit code gate: exit 2 if near-zero (rms < thresh) %% exceeds threshold",
+    )
+    sp_scan.add_argument(
+        "--strict-measurable",
+        action="store_true",
+        help="CI exit code gate: exit 2 if dead neurons are NOT_MEASURABLE (e.g. EXL3/FITQ)",
+    )
     sp_scan.set_defaults(func=_cmd_scan)
 
     sp_prune = sub.add_parser("prune", help="Prune dead or near-zero neurons from a local safetensors model")

@@ -129,8 +129,9 @@ def _make_moe3d_gate_up_model(
     write_safetensors_file(root / "model.safetensors", tensors)
 
 
-def test_version_is_040():
-    assert __version__ == "0.4.0"
+def test_version_is_at_least_040():
+    parts = tuple(int(x) for x in __version__.split(".")[:2])
+    assert parts >= (0, 4)
 
 
 def test_arch_detection_fused_gate_up_no_misclassification():

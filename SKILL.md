@@ -3,7 +3,7 @@ name: weight-xray
 description: Deterministic 7-scan forensic health suite, dead-weight scanner, format-aware lossless pruner, and parity verifier for open-weight LLMs (CPU-only, zero full shard downloads). Use when auditing or health-checking safetensors, GGUF, EXL3, or FITQ models in 1-2 tool calls.
 ---
 
-# weight-xray v0.4.0
+# weight-xray v0.5.0
 
 Equal co-authors: Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), Aktor Lab.
 
@@ -38,7 +38,28 @@ Equal co-authors: Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), Aktor Lab.
    - `summary.json` (`status`, `format`, `weight_dtype`, `exact_dead_pct`, `effective_dead_pct`, `near_zero_pct`, `worst_layers`, `pruning_estimate`)
    - `REPORT.md`, `report.html`, `dot_matrix.svg` (+ `dot_matrix.png` when Pillow is available)
 
-Gated repos never crash batch runs: both `health` and `audit` write `status: "gated"` cleanly and exit `0`.
+4. Compare two models (`base` vs `candidate`, HF repo IDs over HTTP Range or local checkpoints) under a single shared `--max-gb` byte cap:
+   ```bash
+   CUDA_VISIBLE_DEVICES="" weight-xray diff <base> <candidate> --out <diff_dir> --mode quick --max-gb 0.5 --fail-on regression
+   ```
+   Outputs in `<diff_dir>` (when `--out` is passed):
+   - `diff_summary.json` (`metrics`, `layers.top_regressions`, `layers.top_improvements`, `health.checks`, `vram`, `network`)
+   - `DIFF_REPORT.md` (dead/near-zero deltas with strict `not measurable` preservation for `EXL3`/`FITQ`, 7-scan health transitions, header-only VRAM & 128K FP8 card-fit delta)
+   - Pass `--skip-health` for a faster dead-weight + header-only VRAM diff, `--max-dead-delta <pct>` (default `0.0`) to allow bounded tolerance, and `--quiet` for 1-line CI output.
+
+Gated repos never crash batch runs without policy gates: both `health` and `audit` write `status: "gated"` cleanly and exit `0`. When any `--fail-on*` or `--strict-measurable` CI policy gate is passed (or on any `diff` error), unavailable/budget errors exit `1`.
+
+## CI Exit Codes (`--fail-on`)
+
+Standardized exit code contract across `health`, `audit`, `scan`, and `diff`:
+- `0`: completed and passed policy gates (or no gate requested)
+- `2`: completed cleanly, policy gate failed
+- `1`: runtime, network, gated/not-found, invalid threshold, or `--max-gb` budget error
+
+Gate flags:
+- `health`: `--fail-on fail` (exits `2` on `FAIL`) or `--fail-on warn` (exits `2` on `WARN` or `FAIL`)
+- `audit` / `scan`: `--fail-on-dead <pct>`, `--fail-on-near-zero <pct>`, `--strict-measurable` (exits `2` if dead neurons are `not measurable`)
+- `diff`: `--fail-on regression` (exits `2` on any `PASS->WARN/FAIL` or `WARN->FAIL` health regression, or if exact/effective dead % or near-zero % increases strictly more than `--max-dead-delta <pct>`, default `0.0`)
 
 ## Prune-Before-Quantize Alignment Guide
 

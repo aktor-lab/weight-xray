@@ -1,6 +1,6 @@
 ![weight-xray](assets/social-preview.png)
 
-# weight-xray v0.4.0
+# weight-xray v0.5.0
 
 **Deterministic 7-scan forensic health suite, dead-weight scanner, and lossless pruner for open-weight LLMs without downloading full shards.** Every number with a receipt.
 
@@ -77,11 +77,68 @@ weight-xray prune ./model --out ./model-pruned-ragged --mode exact --layout ragg
 #   MXFP4 re-blocking is near-lossless (see Honest Catch 6), so ragged verify can
 #   report > 1e-5 relative L2 and fail the strict exact gate by design.
 
+# Compare a base checkpoint against a candidate (HF HTTP Range or local) under a shared byte cap
+weight-xray diff <base_repo_or_dir> <candidate_repo_or_dir> --out ./diff-out --mode quick --max-gb 0.5 --fail-on regression
+
 # Launch the Polar Studio Light local Web UI (zero Node/npm)
 weight-xray ui --port 8765
 ```
 
 *(For local development from a clone: `git clone https://github.com/aktor-lab/weight-xray && cd weight-xray && pip install -e .`.)*
+
+---
+
+## CI Policy Gates (`--fail-on`) & GitHub Actions Example
+
+`weight-xray` uses a standardized 3-way exit code contract across `health`, `audit`, `scan`, and `diff`:
+
+- **`0`**: completed and passed policy gates (or no gate requested)
+- **`2`**: completed cleanly, policy gate failed
+- **`1`**: runtime, network, gated/not-found, invalid threshold, or `--max-gb` budget error
+
+| Command | Policy Gate Flags |
+|---|---|
+| `health` | `--fail-on fail` (exits `2` on `FAIL`) or `--fail-on warn` (exits `2` on `WARN` or `FAIL`) |
+| `audit` / `scan` | `--fail-on-dead <pct>`, `--fail-on-near-zero <pct>`, `--strict-measurable` (exits `2` when dead neurons are `not measurable`) |
+| `diff` | `--fail-on regression` (exits `2` on any `PASS->WARN/FAIL` or `WARN->FAIL` health regression, or dead/near-zero increase `>` `--max-dead-delta <pct>`, default `0.0`) |
+
+Copy-pasteable GitHub Actions CI step (CPU-only, zero full shard downloads):
+
+```yaml
+name: model-checkpoint-gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_model:
+        description: "Base Hugging Face repo ID"
+        required: true
+      candidate_model:
+        description: "Candidate Hugging Face repo ID"
+        required: true
+
+jobs:
+  weight-xray-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: astral-sh/setup-uv@v5
+      - name: Run weight-xray regression and health gate
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          uvx weight-xray health "${{ inputs.candidate_model }}" \
+            --out ./health-out --mode quick --max-gb 0.5 --fail-on fail --quiet
+          uvx weight-xray diff "${{ inputs.base_model }}" "${{ inputs.candidate_model }}" \
+            --out ./diff-out --mode quick --max-gb 0.5 --fail-on regression --max-dead-delta 0.5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: weight-xray-ci-reports
+          path: |
+            ./health-out/
+            ./diff-out/
+```
 
 ---
 
@@ -124,6 +181,68 @@ In a **3-year Mistral chronological audit** across 25 public repositories (2.12 
 
 ---
 
+## Real Pruned `relu2` Receipt (`nvidia/Nemotron-H-8B-Reasoning-128K`)
+
+End-to-end CPU-only (`CUDA_VISIBLE_DEVICES=""`) streaming prune, parity verification, and forensic diff on the real 16.22 GB BF16 `nvidia/Nemotron-H-8B-Reasoning-128K` Mamba-hybrid checkpoint (24 `relu2` 2-projection MLP layers `up_proj` + `down_proj` out of 52 total layers, `intermediate_size = 21,504`, `516,096` total MLP neurons):
+
+| Field | Measured Receipt |
+|---|---|
+| Source checkpoint | `nvidia/Nemotron-H-8B-Reasoning-128K` (BF16, 4 shards, `15.0890 GiB` / `16,201,705,472 B`) |
+| HTTP Range pre-scan (`--mode deep --max-gb 0.5`) | `528.54 MB` streamed in `14.2s` (`3/24` layers within cap: `L01 4.72%`, `L03 23.44%`, `L05 10.14%` near-zero) |
+| Prune mode & alignment | `--mode near-zero --rms-thresh 1e-4 --align 128` (paired `up_proj` & `down_proj` check) |
+| Pruned neurons (24 layers) | `9,806` raw paired near-zero (`1.90%`, peak `L03`: `5,040 / 21,504 = 23.44%`); `9,472` (`1.84%`) removed after 128-alignment (`334` zero-pad columns) |
+| Uniform vs Per-Layer savings | `--layout uniform`: **`0.000000 GiB`** (`global_uniform_width = 21,504`, blocked by 100%-alive L21-L51) vs `--layout per-layer`: **`0.144531 GiB`** (`155,189,248 B`, `-0.96%` total checkpoint, `100.00%` gap) |
+| Streaming output | `4` shards (`--max-shard-gb 5.0`), `7` generated files + `39` copied auxiliary files (`14.9445 GiB` / `16,046,516,224 B`) |
+| CPU wall time & peak RSS | **`108.38s`** (`1m 48.38s`) wall time, **`5,459.43 MiB`** (`5,590,456 KiB`) peak RSS (~1/3 of checkpoint size) |
+| `verify` (`--samples 32`, all 24 layers) | **PASS** (`structure=PASS`, `4 shards`, `311 tensors`), `max_rel_l2 = 2.039e-07`, `min_cosine_sim = 1.000000000` (`0.999999999999979`), `max_abs_err = 3.815e-05`, `max_abs_kl_proxy = 4.141e-13` |
+| `diff` (`src -> pruned`, quick 12/24 layers) | Near-zero `1.3796% -> 0.0911%` (`-1.2885 pp`), exact dead `0.0000% -> 0.0911%` (`+0.0911 pp` from 128-alignment tail zero-padding), weights `15.09 GiB -> 14.94 GiB` (`-0.14 GiB`), 128K FP8 card `24GB -> 24GB`, health `WARN->WARN` (all 7 checks unchanged) |
+
+Compact receipt JSON:
+
+```json
+{
+  "source_repo": "nvidia/Nemotron-H-8B-Reasoning-128K",
+  "mode": "near-zero",
+  "rms_thresh": 1e-4,
+  "layout": "per-layer",
+  "align": 128,
+  "neurons_total": 516096,
+  "neurons_raw_pruned": 9806,
+  "neurons_removed_aligned": 9472,
+  "uniform_saved_gib": 0.0,
+  "per_layer_saved_gib": 0.144531,
+  "shard_count": 4,
+  "wall_time_sec": 108.38,
+  "peak_rss_mib": 5459.43,
+  "verify_passed": true,
+  "max_rel_l2": 2.0387125132819482e-07,
+  "min_cosine_sim": 0.9999999999999791,
+  "diff_near_zero_delta_pp": -1.288508,
+  "diff_weight_gib_delta": -0.144531,
+  "diff_health_transition": "WARN->WARN"
+}
+```
+
+Reproducible CPU-only commands:
+
+```bash
+# 1. Zero-download HTTP Range pre-scan
+CUDA_VISIBLE_DEVICES="" weight-xray scan nvidia/Nemotron-H-8B-Reasoning-128K --mode deep --max-gb 0.5
+
+# 2. Download source weights locally, compare uniform dry-run vs per-layer streaming prune
+hf download nvidia/Nemotron-H-8B-Reasoning-128K --local-dir ./nemotron-h-src
+CUDA_VISIBLE_DEVICES="" weight-xray prune ./nemotron-h-src --out ./nemotron-h-uniform --mode near-zero --rms-thresh 1e-4 --layout uniform --align 128 --dry-run
+CUDA_VISIBLE_DEVICES="" weight-xray prune ./nemotron-h-src --out ./nemotron-h-pruned --mode near-zero --rms-thresh 1e-4 --layout per-layer --align 128 --max-shard-gb 5.0
+
+# 3. Verify MLP-block forward parity & checkpoint structure, then diff
+CUDA_VISIBLE_DEVICES="" weight-xray verify ./nemotron-h-src ./nemotron-h-pruned --samples 32
+CUDA_VISIBLE_DEVICES="" weight-xray diff ./nemotron-h-src ./nemotron-h-pruned --out ./nemotron-h-diff
+```
+
+> **Honest caveat:** `--mode near-zero` removes `rms < 1e-4` weight-decay plateau neurons and is **not guaranteed bit-exact lossless** (unlike `--mode exact`). Even though synthetic block-level parity passes tightly (`max_rel_l2 = 2.039e-07`, `min_cosine_sim = 1.000000000`), always check downstream evaluation perplexity/benchmarks before serving a near-zero pruned checkpoint. Additionally, `--layout per-layer` emits `weight_xray_per_layer_manifest.json` and requires inference engine support for per-layer intermediate widths.
+
+---
+
 ## Local Agent Test (`Qwen4-35B-A3B`)
 
 To prove `weight-xray` is truly agent-ergonomic out of the box, we ran a live end-to-end dogfood test with a local **`Qwen4-35B-A3B`** model (NVFP4 + DFlash-2, `--reasoning-effort none`) given **ONLY `SKILL.md`** and a single CPU-only shell tool.
@@ -160,9 +279,10 @@ Dogfooding with `Qwen4-35B-A3B` immediately caught two real JSON-reporting frict
 | Command | Purpose |
 |---|---|
 | `weight-xray doctor` | Check Python, optional Pillow/torch/safetensors, and HF auth status |
-| `weight-xray health <target> --out <dir>` | 7-scan deterministic forensic health suite printing a terminal summary (`--quiet` for 1 line) and saving `health_summary.json` and `HEALTH_REPORT.md` |
-| `weight-xray audit <target> --out <dir>` | 1-command dead-neuron audit printing a terminal summary (`--quiet` for 1 line) and saving `summary.json`, `REPORT.md`, `report.html`, `dot_matrix.svg/.png` |
-| `weight-xray scan <target>` | Scan HF repo (HTTP Range), local `.safetensors`, `.gguf`, `EXL3`, or `FITQ` |
+| `weight-xray health <target> --out <dir>` | 7-scan deterministic forensic health suite (`--quiet`, `--fail-on fail\|warn`) saving `health_summary.json` and `HEALTH_REPORT.md` |
+| `weight-xray audit <target> --out <dir>` | 1-command dead-neuron audit (`--quiet`, `--fail-on-dead`, `--fail-on-near-zero`, `--strict-measurable`) saving `summary.json`, `REPORT.md`, `report.html`, `dot_matrix.svg/.png` |
+| `weight-xray diff <base> <cand>` | Compare base vs candidate models over HTTP Range or local disk under a shared `--max-gb` cap (`--out`, `--skip-health`, `--fail-on regression`, `--max-dead-delta`) |
+| `weight-xray scan <target>` | Scan HF repo (HTTP Range), local `.safetensors`, `.gguf`, `EXL3`, or `FITQ` (`--fail-on-dead`, `--fail-on-near-zero`, `--strict-measurable`) |
 | `weight-xray prune <dir> --out <out>` | Streaming multi-shard lossless/near-lossless compaction (`uniform`/`per-layer`/`ragged`, `--max-shard-gb`, `--prune-shared`, `--target-format`, `--dry-run`); supports fused `gate_up_proj`, copies auxiliary files, refuses `--out` overlapping the source |
 | `weight-xray verify <orig> <pruned>` | Structural shard/index/config check plus sampled MLP/MoE block parity on synthetic Gaussian + sparse Laplace probes (optional `--full-logits` for CPU CausalLM logits) |
 | `weight-xray report <scan.json>` | Render Polar Studio Light HTML report, SVG card, and 2D dot-matrix |

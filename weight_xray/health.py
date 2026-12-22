@@ -46,6 +46,7 @@ from .gguf import (
 )
 from .hf_range import (
     BudgetExceededError,
+    ByteTracker,
     GatedRepoError,
     HFRangeClient,
     RepoNotFoundError,
@@ -1312,10 +1313,18 @@ def _open_handle(
     cap_bytes: int,
     workers: int,
     revision: str,
+    shared_tracker: ByteTracker | None = None,
 ) -> _ModelHandle:
     target_str = str(target)
     if _is_remote_repo(target_str):
-        client = HFRangeClient(target_str, revision=revision, cap_bytes=cap_bytes, workers=workers)
+        client = HFRangeClient(
+            target_str,
+            revision=revision,
+            cap_bytes=cap_bytes,
+            workers=workers,
+        )
+        if shared_tracker is not None:
+            client.tracker = shared_tracker
         files_with_sizes = client.list_repo_files_with_sizes(recursive=False)
         file_names = [p for p, _ in files_with_sizes]
         size_map = {p: sz for p, sz in files_with_sizes}
@@ -2871,20 +2880,53 @@ def _run_check_aux_modules(handle: _ModelHandle, mode: str) -> dict[str, Any]:
 # =====================================================================
 
 
+def compute_header_vram_fit(
+    target: str | Path,
+    max_gb: float = 0.5,
+    workers: int = 8,
+    revision: str = "main",
+    shared_tracker: ByteTracker | None = None,
+) -> dict[str, Any]:
+    """Compute header-only (<2 MB) VRAM fit receipt without running matrix health scans."""
+    cap_bytes = shared_tracker.cap if shared_tracker is not None else gb_to_cap_bytes(max_gb)
+    handle = _open_handle(
+        str(target),
+        cap_bytes=cap_bytes,
+        workers=workers,
+        revision=revision,
+        shared_tracker=shared_tracker,
+    )
+    return compute_vram_fit_receipt(
+        cfg=handle.cfg,
+        weight_bytes=handle.total_weight_bytes,
+        dtype_bytes=handle.dtype_bytes,
+        weight_source=handle.weight_source,
+        gguf_meta=handle.gguf_meta,
+    )
+
+
 def run_health_suite(
     target: str | Path,
     mode: str = "quick",
     max_gb: float = 0.5,
     workers: int = 8,
     revision: str = "main",
+    shared_tracker: ByteTracker | None = None,
 ) -> dict[str, Any]:
     """Run all 7 deterministic forensic health checks on a local or HF model."""
     t0 = time.time()
-    cap_bytes = gb_to_cap_bytes(max_gb)
+    cap_bytes = shared_tracker.cap if shared_tracker is not None else gb_to_cap_bytes(max_gb)
+    start_net_bytes = shared_tracker.get() if shared_tracker is not None else 0
     target_str = str(target)
 
     try:
-        handle = _open_handle(target_str, cap_bytes=cap_bytes, workers=workers, revision=revision)
+        handle = _open_handle(
+            target_str,
+            cap_bytes=cap_bytes,
+            workers=workers,
+            revision=revision,
+            shared_tracker=shared_tracker,
+        )
     except GatedRepoError as exc:
         return _unavailable_health_report(target_str, mode, "gated", exc.hint, t0)
     except RepoNotFoundError as exc:
@@ -2939,7 +2981,7 @@ def run_health_suite(
         if c["status"] in ("WARN", "FAIL")
     ]
 
-    net_bytes = handle.net_bytes()
+    net_bytes = max(0, handle.net_bytes() - start_net_bytes)
     return {
         "schema_version": "weight-xray-health/v0.3",
         "tool_version": __version__,

@@ -44,6 +44,7 @@ from .gguf import (
 )
 from .hf_range import (
     BudgetExceededError,
+    ByteTracker,
     GatedRepoError,
     HFRangeClient,
     RepoNotFoundError,
@@ -209,6 +210,7 @@ def _scan_gguf_with_sampling(
     cap_bytes: int = int(2.0 * 1024 ** 3),
     progress_cb: ProgressFn | None = None,
     rms_thresh: float = 1e-4,
+    start_net_bytes: int = 0,
 ) -> dict[str, Any]:
     """Scan GGUF ffn_down tensors by sampling complete rows and counting dead columns.
 
@@ -463,7 +465,7 @@ def _scan_gguf_with_sampling(
     zero_elem_pct_all = (100.0 * tot_zero / tot_elems) if tot_elems else 0.0
     zero_blk_pct_all = (100.0 * tot_zero_blocks / tot_blocks) if tot_blocks else 0.0
     zero_scale_pct_all = (100.0 * tot_zero_scale_blocks / tot_blocks) if tot_blocks else 0.0
-    net_bytes = net_bytes_fn() if net_bytes_fn is not None else 0
+    net_bytes = max(0, net_bytes_fn() - start_net_bytes) if net_bytes_fn is not None else 0
     unbiased = compute_layer_weighted_summary(per_layer)
     savings = compute_savings_breakdown(layer_alive_widths, layers_total=n_layers)
 
@@ -683,6 +685,7 @@ def scan_target(
     workers: int = 8,
     revision: str = "main",
     progress_cb: ProgressFn | None = None,
+    shared_tracker: ByteTracker | None = None,
 ) -> dict[str, Any]:
     """
     Scan a Hugging Face repo ID, local safetensors directory/file, or local .gguf file.
@@ -690,7 +693,8 @@ def scan_target(
     """
     t0 = time.time()
     target_str = str(target).strip()
-    cap_bytes = gb_to_cap_bytes(max_gb)
+    cap_bytes = shared_tracker.cap if shared_tracker is not None else gb_to_cap_bytes(max_gb)
+    start_net_bytes = shared_tracker.get() if shared_tracker is not None else 0
     is_remote = _is_remote_repo(target_str)
 
     if not is_remote:
@@ -716,7 +720,14 @@ def scan_target(
     _emit(progress_cb, stage="index", message=f"Loading metadata index for {target_str}", pct=5)
 
     if is_remote:
-        client = HFRangeClient(target_str, revision=revision, cap_bytes=cap_bytes, workers=workers)
+        client = HFRangeClient(
+            target_str,
+            revision=revision,
+            cap_bytes=cap_bytes,
+            workers=workers,
+        )
+        if shared_tracker is not None:
+            client.tracker = shared_tracker
         try:
             wm, cfg = client.fetch_index()
         except FileNotFoundError:
@@ -757,8 +768,9 @@ def scan_target(
                 cap_bytes=cap_bytes,
                 progress_cb=progress_cb,
                 rms_thresh=rms_thresh,
+                start_net_bytes=start_net_bytes,
             )
-            _emit(progress_cb, stage="done", message="Remote GGUF scan complete", pct=100, bytes_downloaded=client.tracker.get())
+            _emit(progress_cb, stage="done", message="Remote GGUF scan complete", pct=100, bytes_downloaded=max(0, client.tracker.get() - start_net_bytes))
             return rep
         source = "hf_http_range"
     else:
@@ -910,6 +922,7 @@ def scan_target(
     escalated_layers: list[int] = []
     paired_checks: list[dict[str, Any]] = []
     layer_alive_widths: list[dict[str, Any]] = []
+    hit_budget = False
 
     quick_remote_tensor_cap = _QUICK_REMOTE_TENSOR_CAP_BYTES if (is_remote and mode == "quick") else None
 
@@ -942,6 +955,7 @@ def scan_target(
                     sz = info["data_offsets"][1] - info["data_offsets"][0]
                     res_sz = min(sz, quick_remote_tensor_cap) if quick_remote_tensor_cap else sz
                     if not client.tracker.reserve(res_sz):
+                        hit_budget = True
                         continue
                 futs[
                     ex.submit(analyze_item_2d, k, hdrs, 0, True, quick_remote_tensor_cap, is_remote)
@@ -953,6 +967,7 @@ def scan_target(
                 try:
                     rec = fut.result()
                 except BudgetExceededError:
+                    hit_budget = True
                     continue
                 recs_by_layer[L][E] = rec
                 done += 1
@@ -1110,10 +1125,12 @@ def scan_target(
             chosen_e = _pick_even(list(range(E_tot)), budget["p1_experts"])
             for E in chosen_e:
                 if is_remote and client is not None and not client.tracker.can_fit(eb):
+                    hit_budget = True
                     break
                 try:
                     raw, _, _ = fetch_slice_raw(k, hdrs, E * eb, (E + 1) * eb)
                 except BudgetExceededError:
+                    hit_budget = True
                     break
                 eff_cols = sub_shape[1] * 2 if st_dtype in ("U8", "I8") else sub_shape[1]
                 out_axis = _resolve_out_axis((sub_shape[0], eff_cols), plan.hidden_size, default_axis=0)
@@ -1158,6 +1175,7 @@ def scan_target(
                 iinfo = hdrs[wm[ik]][1][ik]
                 total_item_sz += iinfo["data_offsets"][1] - iinfo["data_offsets"][0]
             if is_remote and client is not None and not client.tracker.can_fit(total_item_sz):
+                hit_budget = True
                 continue
 
             try:
@@ -1172,6 +1190,7 @@ def scan_target(
                 if sc_key is not None:
                     sc_raw, sc_dt, _ = fetch_raw_and_info(sc_key, hdrs)
             except BudgetExceededError:
+                hit_budget = True
                 continue
             recs_by_layer[L][E] = analyze_trellis_tensor(
                 t_raw,
@@ -1206,6 +1225,7 @@ def scan_target(
                     sz = info["data_offsets"][1] - info["data_offsets"][0]
                     res_sz = min(sz, quick_remote_tensor_cap) if quick_remote_tensor_cap else sz
                     if not client.tracker.reserve(res_sz):
+                        hit_budget = True
                         continue
                 futs[
                     ex.submit(analyze_item_2d, k, hdrs, 0, True, quick_remote_tensor_cap, is_remote)
@@ -1218,6 +1238,7 @@ def scan_target(
                 try:
                     recs_by_layer[L][0] = fut.result()
                 except BudgetExceededError:
+                    hit_budget = True
                     continue
                 done += 1
                 _emit(
@@ -1291,6 +1312,9 @@ def scan_target(
             entry["scale_stats"] = ls["scale_stats"]
         per_layer.append(entry)
 
+    if not per_layer and hit_budget and shared_tracker is not None:
+        raise BudgetExceededError(cap_bytes)
+
     summary = summarize_records(all_recs)
     unbiased = compute_layer_weighted_summary(per_layer)
     # Report down_proj/w2 bytes scaled to full model (total experts x total layers)
@@ -1342,7 +1366,7 @@ def scan_target(
     )
     if not sampling["complete"]:
         catches.insert(0, sampling_note(sampling, headline_dead))
-    net_bytes = client.tracker.get() if client else 0
+    net_bytes = max(0, client.tracker.get() - start_net_bytes) if client else 0
 
     _emit(progress_cb, stage="done", message="Scan complete", pct=100, bytes_downloaded=net_bytes)
 

@@ -1,0 +1,51 @@
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Run CPU test suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: uv run --with pytest --with pillow pytest -q
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Smoke-test built wheel in isolated venv
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          uv venv /tmp/weight-xray-wheel-smoke
+          uv pip install --python /tmp/weight-xray-wheel-smoke/bin/python dist/*.whl
+          /tmp/weight-xray-wheel-smoke/bin/weight-xray --version
+          /tmp/weight-xray-wheel-smoke/bin/weight-xray diff --help > /dev/null
+      - name: Upload release distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+  publish:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download release distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+      - name: Publish to PyPI via Trusted Publisher
+        uses: pypa/gh-action-pypi-publish@release/v1
