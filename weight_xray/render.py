@@ -21,6 +21,8 @@ import json
 import sys
 from typing import Any
 
+from .formats import fmt_pct
+
 FOOTER_TEXT = "@lasse_ai · @niklaslenz_ai · @AktorLab | Every number with a receipt"
 
 
@@ -32,7 +34,7 @@ def _use_ansi(force: bool | None = None) -> bool:
 
 def _layer_metric(layer: dict[str, Any]) -> tuple[float, str]:
     """Choose the most informative per-layer % metric for display."""
-    eff = float(layer.get("effective_dead_neuron_pct", layer.get("dead_neuron_pct", 0.0)))
+    eff = float(layer.get("effective_dead_neuron_pct", layer.get("dead_neuron_pct", 0.0)) or 0.0)
     if eff > 0:
         return eff, "dead"
     nz = layer.get("near_zero")
@@ -91,9 +93,10 @@ def format_terminal_report(report: dict[str, Any], ansi: bool | None = None) -> 
 
     lines.append("")
     lines.append(f"{BOLD}  Summary (layer-weighted unbiased){RESET}")
+    measurable = u.get("dead_neuron_pct", 0.0) is not None
     lines.append(
-        f"    Exact dead neurons:     {BOLD}{u.get('dead_neuron_pct', 0.0):.4f}%{RESET} "
-        f"(sampled: {s.get('dead_neurons', 0):,} / {s.get('neurons', 0):,})"
+        f"    Exact dead neurons:     {BOLD}{fmt_pct(u.get('dead_neuron_pct', 0.0))}{RESET}"
+        + (f" (sampled: {s.get('dead_neurons', 0):,} / {s.get('neurons', 0):,})" if measurable else "")
     )
     if u.get("effective_dead_neuron_pct", 0.0) != u.get("dead_neuron_pct", 0.0):
         lines.append(f"    Effective dead (scale): {BOLD}{u.get('effective_dead_neuron_pct', 0.0):.4f}%{RESET}")
@@ -106,7 +109,7 @@ def format_terminal_report(report: dict[str, Any], ansi: bool | None = None) -> 
         f"(+0={s.get('pos_zero_elems', 0):,}, -0={s.get('neg_zero_elems', 0):,})"
     )
 
-    if sav.get("unaligned_bytes", 0) > 0:
+    if (sav.get("unaligned_bytes") or 0) > 0:
         lines.append("")
         lines.append(f"{BOLD}  Theoretical Savings (sampled w2/down_proj basis){RESET}")
         lines.append(
@@ -116,7 +119,7 @@ def format_terminal_report(report: dict[str, Any], ansi: bool | None = None) -> 
         )
 
     per_layer = report.get("per_layer", [])
-    if per_layer:
+    if per_layer and measurable:
         vals = [_layer_metric(l) for l in per_layer]
         max_pct = max((v[0] for v in vals), default=0.0)
         lines.append("")
@@ -152,9 +155,13 @@ def render_svg(report: dict[str, Any]) -> str:
     s = report.get("summary", {})
     sav = report.get("savings", {})
 
-    dead_pct = float(u.get("effective_dead_neuron_pct", u.get("dead_neuron_pct", 0.0)))
+    measurable = u.get("effective_dead_neuron_pct", u.get("dead_neuron_pct", 0.0)) is not None
+    dead_pct = float(u.get("effective_dead_neuron_pct", u.get("dead_neuron_pct", 0.0)) or 0.0)
     near_pct = u.get("near_zero_rms_pct")
-    if dead_pct > 0:
+    if not measurable:
+        headline_val = "n/a"
+        headline_lbl = "DEAD NEURONS NOT MEASURABLE"
+    elif dead_pct > 0:
         headline_val = f"{dead_pct:.2f}%"
         headline_lbl = "EFFECTIVE DEAD NEURONS"
     elif near_pct is not None and float(near_pct) > 0:
@@ -165,10 +172,10 @@ def render_svg(report: dict[str, Any]) -> str:
         headline_lbl = "DEAD NEURONS"
 
     ze_pct = f"{s.get('zero_elem_pct', 0.0):.2f}%"
-    rag_gib = f"{sav.get('ragged_128_gib', 0.0):.3f} GiB"
-    uni_gib = f"{sav.get('uniform_128_gib', 0.0):.3f} GiB"
+    rag_gib = f"{sav.get('ragged_128_gib', 0.0):.3f} GiB" if measurable else "n/a"
+    uni_gib = f"{sav.get('uniform_128_gib', 0.0):.3f} GiB" if measurable else "n/a"
 
-    per_layer = report.get("per_layer", [])[:24]
+    per_layer = report.get("per_layer", [])[:24] if measurable else []
     bars_svg: list[str] = []
     if per_layer:
         vals = [_layer_metric(l)[0] for l in per_layer]
@@ -404,13 +411,17 @@ def render_html(report: dict[str, Any]) -> str:
   const U = R.unbiased || {{}};
   const S = R.summary || {{}};
   const V = R.savings || {{}};
+  const NA = "not measurable";
+  const measurable = U.dead_neuron_pct !== null;
+  const gib = v => measurable ? (v || 0).toFixed(4) + " GiB" : NA;
+  const pct = v => v === null ? NA : (v || 0).toFixed(4) + "%";
   const kpis = [
-    ["Unbiased Dead %", (U.dead_neuron_pct || 0).toFixed(4) + "%", "sampled " + (S.dead_neurons || 0).toLocaleString() + " / " + (S.neurons || 0).toLocaleString()],
-    ["Effective Dead %", (U.effective_dead_neuron_pct || 0).toFixed(4) + "%", "incl. zero scale blocks"],
+    ["Unbiased Dead %", pct(U.dead_neuron_pct), measurable ? "sampled " + (S.dead_neurons || 0).toLocaleString() + " / " + (S.neurons || 0).toLocaleString() : "see catches"],
+    ["Effective Dead %", pct(U.effective_dead_neuron_pct), "incl. zero scale blocks"],
     ["Near-Zero RMS %", U.near_zero_rms_pct == null ? "n/a" : U.near_zero_rms_pct.toFixed(4) + "%", "rms < " + (R.rms_thresh || 1e-4)],
     ["Zero Elems (+0/-0)", (S.zero_elem_pct || 0).toFixed(4) + "%", "-0 share: " + (S.neg_zero_share_pct || 0).toFixed(1) + "%"],
-    ["Ragged-128 Saved", (V.ragged_128_gib || 0).toFixed(4) + " GiB", (V.ragged_128_retention_pct || 100).toFixed(1) + "% of unaligned"],
-    ["Uniform-128 Saved", (V.uniform_128_gib || 0).toFixed(4) + " GiB", (V.uniform_128_retention_pct || 100).toFixed(1) + "% of unaligned"],
+    ["Ragged-128 Saved", gib(V.ragged_128_gib), measurable ? (V.ragged_128_retention_pct || 100).toFixed(1) + "% of unaligned" : ""],
+    ["Uniform-128 Saved", gib(V.uniform_128_gib), measurable ? (V.uniform_128_retention_pct || 100).toFixed(1) + "% of unaligned" : ""],
   ];
   document.getElementById("kpis").innerHTML = kpis.map(([l, v, sub]) =>
     '<div class="kpi"><div class="kpi-label">' + escHtml(l) + '</div><div class="kpi-val">' + escHtml(v) + '</div><div class="kpi-sub">' + escHtml(sub) + '</div></div>'
@@ -423,6 +434,7 @@ def render_html(report: dict[str, Any]) -> str:
 
   const layers = R.per_layer || [];
   function metricOf(l) {{
+    if (l.dead_neuron_pct === null) return [0, "n/a"];
     const eff = l.effective_dead_neuron_pct || l.dead_neuron_pct || 0;
     if (eff > 0) return [eff, "dead"];
     if (l.near_zero) return [l.near_zero.rms_lt_thresh_pct || l.near_zero.rms_lt_1e4_pct || 0, "near"];
@@ -446,7 +458,7 @@ def render_html(report: dict[str, Any]) -> str:
       const hot = v > 0 && v >= maxV * 0.7 ? " hot" : "";
       return '<div class="bar-row"><span>L' + escHtml(String(l.layer).padStart(2, "0")) + (l.escalated ? "*" : "") + '</span>' +
         '<div class="bar-track"><div class="bar-fill' + hot + '" style="width:' + w.toFixed(1) + '%"></div></div>' +
-        '<span style="text-align:right">' + v.toFixed(2) + '%</span>' +
+        '<span style="text-align:right">' + (tag === "n/a" ? "n/a" : v.toFixed(2) + "%") + '</span>' +
         '<span style="color:#7A7E88;text-align:right">' + escHtml(tag) + '</span></div>';
     }}).join("") || '<div class="meta">No matching layers.</div>';
 
@@ -455,8 +467,8 @@ def render_html(report: dict[str, Any]) -> str:
       return '<tr><td>L' + escHtml(String(l.layer).padStart(2, "0")) + (l.escalated ? "*" : "") + '</td>' +
         '<td>' + escHtml(l.dtype) + '</td>' +
         '<td>' + escHtml(l.sampled_experts) + '/' + escHtml(l.total_experts) + '</td>' +
-        '<td>' + (l.dead_neuron_pct || 0).toFixed(4) + '%</td>' +
-        '<td>' + (l.effective_dead_neuron_pct || 0).toFixed(4) + '%</td>' +
+        '<td>' + pct(l.dead_neuron_pct) + '</td>' +
+        '<td>' + pct(l.effective_dead_neuron_pct) + '</td>' +
         '<td>' + escHtml(nz) + '</td>' +
         '<td>' + (l.zero_elem_pct || 0).toFixed(4) + '%</td>' +
         '<td>' + escHtml(l.min_alive ?? "-") + '-' + escHtml(l.max_alive ?? "-") + '</td></tr>';

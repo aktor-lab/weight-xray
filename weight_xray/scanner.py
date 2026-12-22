@@ -137,6 +137,14 @@ def _build_honest_catches(
             "are IEEE/FP4 -0.0. Naive `== 0x00` scans miss them completely."
         )
 
+    measurable = summary.get("dead_neuron_pct", 0.0) is not None
+    if not measurable:
+        catches.append(
+            "Dead neurons are NOT MEASURABLE in EXL3/FITQ trellis weights: the svh/suh scales do not say "
+            "which neurons are dead. No dead-neuron percentage and no pruning estimate are reported. "
+            "This is not a clean bill; scan the source BF16/MXFP4 weights instead."
+        )
+
     if summary.get("dead_neuron_pct", 0.0) == 0.0 and (summary.get("zero_elem_pct", 0.0) > 5.0):
         catches.append(
             f"Normal quantization rounding: {summary['zero_elem_pct']:.2f}% individual elements are exact zero, "
@@ -144,14 +152,14 @@ def _build_honest_catches(
         )
 
     nz = summary.get("near_zero")
-    if nz and unbiased.get("dead_neuron_pct", 0.0) < 0.05 and (unbiased.get("near_zero_rms_pct") or 0.0) > 0.1:
+    if nz and measurable and unbiased.get("dead_neuron_pct", 0.0) < 0.05 and (unbiased.get("near_zero_rms_pct") or 0.0) > 0.1:
         catches.append(
             f"BF16/FP16 decay plateau: exact-zero dead neurons are {unbiased['dead_neuron_pct']:.4f}%, "
             f"but unbiased layer-weighted near-zero (rms < {nz['rms_thresh']:.0e}) is {unbiased['near_zero_rms_pct']:.2f}%. "
             "Weight decay often parks dead relu2 neurons near 1e-19..1e-15 instead of literal 0.0."
         )
 
-    if mode == "deep" and abs(unbiased.get("sampling_bias_pp", 0.0)) >= 0.05:
+    if mode == "deep" and abs(unbiased.get("sampling_bias_pp") or 0.0) >= 0.05:
         catches.append(
             f"Sampling-bias correction applied: naive pooled average gives {unbiased['naive_pooled_dead_pct']:.4f}% "
             f"vs unbiased layer-weighted {unbiased['dead_neuron_pct']:.4f}% "
@@ -498,6 +506,7 @@ def _scan_gguf_with_sampling(
         ),
         "partial_row_sampling": bool(row_sampled_any),
         "rms_thresh": rms_thresh,
+        "dead_neurons_measurable": True,
         "network_bytes_downloaded": net_bytes,
         "network_mb_downloaded": round(net_bytes / 1e6, 2),
         "elapsed_sec": round(time.time() - t0, 3),
@@ -1164,8 +1173,9 @@ def scan_target(
         eb = lrecs[0]["total_bytes"]
         est_layer_bytes = eb * n_e_tot
         est_layer_gib = est_layer_bytes / (1024 ** 3)
-        est_dead_gib = est_layer_gib * (ls["dead_neuron_pct"] / 100.0)
-        alive_widths = [r["neurons"] - r["effective_dead_neurons"] for r in lrecs]
+        measurable = ls["dead_neurons"] is not None
+        est_dead_gib = est_layer_gib * (ls["dead_neuron_pct"] / 100.0) if measurable else None
+        alive_widths = [r["neurons"] - r["effective_dead_neurons"] for r in lrecs] if measurable else []
         bpe = 0.5 if lrecs[0]["dtype"].startswith("TRELLIS_") else bytes_per_element(lrecs[0]["dtype"])
         out_axis = lrecs[0]["out_axis"]
         bpn = lrecs[0]["eff_shape"][out_axis] * bpe
@@ -1178,7 +1188,9 @@ def scan_target(
                 "total_experts": n_e_tot,
             }
         )
-        dead_pcts = [100.0 * r["dead_neurons"] / r["neurons"] if r["neurons"] else 0.0 for r in lrecs]
+        dead_pcts = (
+            [100.0 * r["dead_neurons"] / r["neurons"] if r["neurons"] else 0.0 for r in lrecs] if measurable else []
+        )
         entry: dict[str, Any] = {
             "layer": L,
             "dtype": lrecs[0]["dtype"],
@@ -1192,16 +1204,16 @@ def scan_target(
             "neg_zero": ls["neg_zero_elems"],
             "dead_neurons": ls["dead_neurons"],
             "neurons": ls["neurons"],
-            "dead_neuron_pct": round(ls["dead_neuron_pct"], 6),
+            "dead_neuron_pct": round(ls["dead_neuron_pct"], 6) if measurable else None,
             "effective_dead_neurons": ls["effective_dead_neurons"],
-            "effective_dead_neuron_pct": round(ls["effective_dead_neuron_pct"], 6),
+            "effective_dead_neuron_pct": round(ls["effective_dead_neuron_pct"], 6) if measurable else None,
             "dead_blocks32": ls["dead_blocks32"],
             "est_layer_gib": round(est_layer_gib, 4),
-            "est_dead_gib": round(est_dead_gib, 4),
-            "min_alive": int(min(alive_widths)),
-            "max_alive": int(max(alive_widths)),
-            "mean_alive": round(float(np.mean(alive_widths)), 1),
-            "expert_dead_pct_range": [round(min(dead_pcts), 2), round(max(dead_pcts), 2)],
+            "est_dead_gib": round(est_dead_gib, 4) if measurable else None,
+            "min_alive": int(min(alive_widths)) if measurable else None,
+            "max_alive": int(max(alive_widths)) if measurable else None,
+            "mean_alive": round(float(np.mean(alive_widths)), 1) if measurable else None,
+            "expert_dead_pct_range": [round(min(dead_pcts), 2), round(max(dead_pcts), 2)] if measurable else None,
             "expert_dead_pcts": [round(x, 3) for x in dead_pcts],
             "row_sliced_tensors": sum(1 for r in lrecs if r.get("row_sliced")),
         }
@@ -1221,6 +1233,13 @@ def scan_target(
         bytes_per_neuron_factor=1.0,
         layers_total=len(all_layers),
     )
+    dead_measurable = summary["dead_neurons"] is not None
+    if not dead_measurable:
+        # Without dead counts there is nothing to estimate: "0 GiB" would be a false statement.
+        savings = {
+            key: (None if key.endswith(("_bytes", "_gib", "_pct")) else value) for key, value in savings.items()
+        }
+        savings["scope"] = "not_measurable"
 
     detected_format = plan.quant_format
     primary_dtype = all_recs[0]["dtype"] if all_recs else "unknown"
@@ -1276,6 +1295,7 @@ def scan_target(
         "partial_row_sampling": bool(row_sliced_total),
         "escalated_layers": escalated_layers,
         "rms_thresh": rms_thresh,
+        "dead_neurons_measurable": dead_measurable,
         "network_bytes_downloaded": net_bytes,
         "network_mb_downloaded": round(net_bytes / 1e6, 2),
         "elapsed_sec": round(time.time() - t0, 3),

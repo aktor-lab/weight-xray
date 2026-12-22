@@ -29,6 +29,8 @@ LEGEND_TEXT = "solid = ~6.25% | ring = trace <3% | dark = live"
 
 
 def _layer_dead_ratio(layer: dict[str, Any]) -> tuple[float, str]:
+    if layer.get("dead_neuron_pct", 0.0) is None:
+        return 0.0, "n/a"
     eff = float(layer.get("effective_dead_neuron_pct", layer.get("dead_neuron_pct", 0.0)))
     if eff > 0:
         return min(1.0, eff / 100.0), "dead"
@@ -109,7 +111,11 @@ def render_dot_matrix_svg(report: dict[str, Any], title: str | None = None) -> s
     u = report.get("unbiased") or {}
     s = report.get("summary") or {}
 
-    dead_pct = float(u.get("effective_dead_neuron_pct", u.get("dead_neuron_pct", 0.0)))
+    measurable = u.get("effective_dead_neuron_pct", u.get("dead_neuron_pct", 0.0)) is not None
+    dead_pct = float(u.get("effective_dead_neuron_pct", u.get("dead_neuron_pct", 0.0)) or 0.0)
+    dead_txt = f"{dead_pct:.2f}%" if measurable else "n/a"
+    if status == "ok" and not measurable:
+        status = "not measurable"
     near_pct = u.get("near_zero_rms_pct")
     ze_pct = float(s.get("zero_elem_pct", 0.0))
 
@@ -141,7 +147,7 @@ def render_dot_matrix_svg(report: dict[str, Any], title: str | None = None) -> s
             cx = box_x + (c + 0.5) * dx
             cy = box_y + (r + 0.5) * dy
             val = grid[r][c]
-            if status == "gated":
+            if status in ("gated", "not measurable"):
                 dots_svg.append(
                     f'<circle cx="{cx + 1.4:.1f}" cy="{cy + 2.0:.1f}" r="{base_r:.1f}" fill="#E4E6EC"/>'
                 )
@@ -217,7 +223,7 @@ def render_dot_matrix_svg(report: dict[str, Any], title: str | None = None) -> s
 
   <rect x="920" y="198" width="296" height="390" rx="10" fill="#F4F4F6" stroke="#D1D3D9" stroke-width="1"/>
   <text x="944" y="232" font-family="ui-monospace, monospace" font-size="11" letter-spacing="1" fill="#7A7E88">EFFECTIVE DEAD</text>
-  <text x="944" y="274" font-family="Inter, system-ui, sans-serif" font-size="40" font-weight="700" fill="#FF4D00">{dead_pct:.2f}%</text>
+  <text x="944" y="274" font-family="Inter, system-ui, sans-serif" font-size="40" font-weight="700" fill="#FF4D00">{dead_txt}</text>
 
   <line x1="944" y1="296" x2="1192" y2="296" stroke="#D1D3D9" stroke-width="1"/>
   <text x="944" y="328" font-family="ui-monospace, monospace" font-size="11" letter-spacing="1" fill="#7A7E88">NEAR-ZERO (RMS&lt;1e-4)</text>
@@ -289,7 +295,11 @@ def render_dot_matrix_png(report: dict[str, Any], out_path: str | Path, title: s
     arch = str(report.get("arch_family", "unknown"))
     u = report.get("unbiased") or {}
     s = report.get("summary") or {}
-    dead_pct = float(u.get("effective_dead_neuron_pct", u.get("dead_neuron_pct", 0.0)))
+    measurable = u.get("effective_dead_neuron_pct", u.get("dead_neuron_pct", 0.0)) is not None
+    dead_pct = float(u.get("effective_dead_neuron_pct", u.get("dead_neuron_pct", 0.0)) or 0.0)
+    dead_txt = f"{dead_pct:.2f}%" if measurable else "n/a"
+    if status == "ok" and not measurable:
+        status = "not measurable"
     near_pct = u.get("near_zero_rms_pct")
     ze_pct = float(s.get("zero_elem_pct", 0.0))
 
@@ -327,7 +337,7 @@ def render_dot_matrix_png(report: dict[str, Any], out_path: str | Path, title: s
         for c in range(n_cols):
             cx = box_x + (c + 0.5) * dx
             val = grid[r][c]
-            if status == "gated":
+            if status in ("gated", "not measurable"):
                 draw.ellipse([cx + 1 - base_r, cy + 2 - base_r, cx + 1 + base_r, cy + 2 + base_r], fill=(228, 230, 236))
                 rr = base_r * 0.85
                 draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=(209, 211, 217))
@@ -351,7 +361,7 @@ def render_dot_matrix_png(report: dict[str, Any], out_path: str | Path, title: s
     # Right summary panel
     draw.rounded_rectangle([920, 198, 1216, 588], radius=10, fill=(244, 244, 246), outline=(209, 211, 217), width=1)
     draw.text((944, 222), "EFFECTIVE DEAD", fill=(122, 126, 136), font=f_sm)
-    draw.text((944, 244), f"{dead_pct:.2f}%", fill=(255, 77, 0), font=f_big)
+    draw.text((944, 244), dead_txt, fill=(255, 77, 0), font=f_big)
     draw.line([(944, 298), (1192, 298)], fill=(209, 211, 217), width=1)
     draw.text((944, 318), "NEAR-ZERO (RMS<1e-4)", fill=(122, 126, 136), font=f_sm)
     draw.text((944, 340), f"{float(near_pct):.2f}%" if near_pct is not None else "n/a", fill=(10, 10, 12), font=f_med)
@@ -390,9 +400,12 @@ def render_timeline_dot_matrix_svg(entries: list[dict[str, Any]], title: str = "
         if len(label) > 40:
             label = label[:37] + "..."
         status = str(e.get("status", "ok"))
+        measurable = e.get("effective_dead_pct", 0.0) is not None
         eff = float(e.get("effective_dead_pct", 0.0) or 0.0)
         near = float(e.get("near_zero_pct", 0.0) or 0.0)
         fmt = str(e.get("format", "st"))
+        if status == "ok" and not measurable:
+            status = "not measurable"
         val = max(eff, near) if status == "ok" else 0.0
         is_trace = 0.0 < val < 2.5
         lit = 0 if (val <= 0.0 or is_trace) else max(1, min(dots_cols, int(math.floor((val / 100.0) * dots_cols + 0.5))))
@@ -423,7 +436,7 @@ def render_timeline_dot_matrix_svg(entries: list[dict[str, Any]], title: str = "
             stat_txt = "GATED"
             stat_col = "#7A7E88"
         elif status != "ok":
-            stat_txt = status.upper()[:12]
+            stat_txt = status.upper()
             stat_col = "#7A7E88"
         else:
             stat_txt = f"dead {eff:.2f}% | nz {near:.2f}%"
@@ -491,9 +504,12 @@ def render_timeline_dot_matrix_png(
         cy = top_y + i * row_h + row_h * 0.5
         label = str(e.get("short_name") or e.get("target") or f"model_{i}")[:40]
         status = str(e.get("status", "ok"))
+        measurable = e.get("effective_dead_pct", 0.0) is not None
         eff = float(e.get("effective_dead_pct", 0.0) or 0.0)
         near = float(e.get("near_zero_pct", 0.0) or 0.0)
         fmt = str(e.get("format", "st"))
+        if status == "ok" and not measurable:
+            status = "not measurable"
         val = max(eff, near) if status == "ok" else 0.0
         is_trace = 0.0 < val < 2.5
         lit = 0 if (val <= 0.0 or is_trace) else max(1, min(dots_cols, int(math.floor((val / 100.0) * dots_cols + 0.5))))
@@ -518,7 +534,7 @@ def render_timeline_dot_matrix_png(
             stat_txt = "GATED"
             stat_col = (122, 126, 136)
         elif status != "ok":
-            stat_txt = status.upper()[:12]
+            stat_txt = status.upper()
             stat_col = (122, 126, 136)
         else:
             stat_txt = f"dead {eff:.2f}% | nz {near:.2f}%"

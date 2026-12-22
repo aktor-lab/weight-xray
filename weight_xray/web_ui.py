@@ -177,12 +177,16 @@ function renderReport(R) {{
   document.getElementById("results").style.display = "block";
   const U = R.unbiased || {{}};
   const V = R.savings || {{}};
+  const NA = "not measurable";
+  const measurable = U.dead_neuron_pct !== null;
+  const gib = v => measurable ? (v || 0).toFixed(4) + " GiB" : NA;
+  const pct = v => v === null ? NA : (v || 0).toFixed(4) + "%";
   const kpis = [
-    ["Unbiased Dead %", (U.dead_neuron_pct || 0).toFixed(4) + "%"],
-    ["Effective Dead %", (U.effective_dead_neuron_pct || 0).toFixed(4) + "%"],
+    ["Unbiased Dead %", pct(U.dead_neuron_pct)],
+    ["Effective Dead %", pct(U.effective_dead_neuron_pct)],
     ["Near-Zero RMS %", U.near_zero_rms_pct == null ? "n/a" : U.near_zero_rms_pct.toFixed(4) + "%"],
-    ["Ragged-128 Saved", (V.ragged_128_gib || 0).toFixed(4) + " GiB"],
-    ["Uniform-128 Saved", (V.uniform_128_gib || 0).toFixed(4) + " GiB"],
+    ["Ragged-128 Saved", gib(V.ragged_128_gib)],
+    ["Uniform-128 Saved", gib(V.uniform_128_gib)],
   ];
   document.getElementById("kpis").innerHTML = kpis.map(([l, v]) =>
     '<div class="kpi"><div class="kpi-label">' + escHtml(l) + '</div><div class="kpi-val">' + escHtml(v) + '</div></div>'
@@ -200,7 +204,7 @@ function renderReport(R) {{
     const hot = v > 0 && v >= maxV * 0.7 ? " hot" : "";
     return '<div class="bar-row"><span>L' + escHtml(String(l.layer).padStart(2, "0")) + '</span>' +
       '<div class="bar-track"><div class="bar-fill' + hot + '" style="width:' + w.toFixed(1) + '%"></div></div>' +
-      '<span style="text-align:right">' + v.toFixed(2) + '%</span></div>';
+      '<span style="text-align:right">' + (l.dead_neuron_pct === null ? "n/a" : v.toFixed(2) + "%") + '</span></div>';
   }}).join("");
   document.getElementById("catches").innerHTML = (R.honest_catches || []).map(c =>
     '<div class="catch">' + escHtml(c) + '</div>'

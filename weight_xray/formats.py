@@ -342,6 +342,15 @@ def analyze_tensor(
     return rec
 
 
+DEAD_KEYS = ("dead_neurons", "dead_neuron_pct", "effective_dead_neurons", "effective_dead_neuron_pct")
+NOT_MEASURABLE = "not measurable"
+
+
+def fmt_pct(value: Any, digits: int = 4) -> str:
+    """Format a percentage; None means the format does not allow measuring it."""
+    return NOT_MEASURABLE if value is None else f"{float(value):.{digits}f}%"
+
+
 def summarize_records(recs: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate a list of per-tensor analysis records."""
     tot_elems = sum(r["total_elems"] for r in recs)
@@ -349,12 +358,13 @@ def summarize_records(recs: list[dict[str, Any]]) -> dict[str, Any]:
     tot_neg = sum(r["neg_zero_elems"] for r in recs)
     tot_z = sum(r["zero_elems"] for r in recs)
     tot_neu = sum(r["neurons"] for r in recs)
-    tot_dead = sum(r["dead_neurons"] for r in recs)
-    tot_eff_dead = sum(r["effective_dead_neurons"] for r in recs)
+    measurable = all(r["dead_neurons"] is not None for r in recs)
+    tot_dead = sum(r["dead_neurons"] for r in recs) if measurable else 0
+    tot_eff_dead = sum(r["effective_dead_neurons"] for r in recs) if measurable else 0
     tot_blk = sum(r["blocks32"] for r in recs)
     tot_dblk = sum(r["dead_blocks32"] for r in recs)
     tot_bytes = sum(r["total_bytes"] for r in recs)
-    tot_dbytes = sum(r["dead_bytes"] for r in recs)
+    tot_dbytes = sum(r["dead_bytes"] for r in recs) if measurable else 0
 
     out: dict[str, Any] = {
         "sampled_tensors": len(recs),
@@ -375,6 +385,9 @@ def summarize_records(recs: list[dict[str, Any]]) -> dict[str, Any]:
         "dead_blocks32": tot_dblk,
         "dead_block32_pct": (100.0 * tot_dblk / tot_blk) if tot_blk else 0.0,
     }
+    if not measurable:
+        for key in ("dead_bytes", *DEAD_KEYS):
+            out[key] = None
 
     near_recs = [r for r in recs if "near_stats" in r]
     if near_recs:
@@ -464,6 +477,7 @@ def compute_layer_weighted_summary(per_layer: list[dict[str, Any]]) -> dict[str,
 
     pooled_dead = 0
     pooled_neu = 0
+    measurable = all(layer.get("dead_neuron_pct", 0.0) is not None for layer in per_layer)
 
     for layer in per_layer:
         sampled_e = max(1, int(layer.get("sampled_experts", 1)))
@@ -474,8 +488,9 @@ def compute_layer_weighted_summary(per_layer: list[dict[str, Any]]) -> dict[str,
             continue
 
         total_weight += layer_weight
-        w_dead += layer_weight * (float(layer.get("dead_neuron_pct", 0.0)) / 100.0)
-        w_eff += layer_weight * (float(layer.get("effective_dead_neuron_pct", layer.get("dead_neuron_pct", 0.0))) / 100.0)
+        if measurable:
+            w_dead += layer_weight * (float(layer.get("dead_neuron_pct", 0.0)) / 100.0)
+            w_eff += layer_weight * (float(layer.get("effective_dead_neuron_pct", layer.get("dead_neuron_pct", 0.0))) / 100.0)
         w_zelem += layer_weight * (float(layer.get("zero_elem_pct", 0.0)) / 100.0)
 
         nz = layer.get("near_zero")
@@ -483,7 +498,7 @@ def compute_layer_weighted_summary(per_layer: list[dict[str, Any]]) -> dict[str,
             near_weight += layer_weight
             w_near += layer_weight * (float(nz.get("rms_lt_thresh_pct", nz.get("rms_lt_1e4_pct", 0.0))) / 100.0)
 
-        pooled_dead += int(layer.get("dead_neurons", 0))
+        pooled_dead += int(layer.get("dead_neurons") or 0)
         pooled_neu += int(layer.get("neurons", 0))
 
     unbiased_dead_pct = (100.0 * w_dead / total_weight) if total_weight > 0 else 0.0
@@ -492,7 +507,7 @@ def compute_layer_weighted_summary(per_layer: list[dict[str, Any]]) -> dict[str,
     unbiased_near_pct = (100.0 * w_near / near_weight) if near_weight > 0 else None
     naive_pooled_dead_pct = (100.0 * pooled_dead / pooled_neu) if pooled_neu > 0 else 0.0
 
-    return {
+    out = {
         "dead_neuron_pct": round(unbiased_dead_pct, 6),
         "effective_dead_neuron_pct": round(unbiased_eff_pct, 6),
         "near_zero_rms_pct": round(unbiased_near_pct, 6) if unbiased_near_pct is not None else None,
@@ -504,6 +519,17 @@ def compute_layer_weighted_summary(per_layer: list[dict[str, Any]]) -> dict[str,
         "naive_pooled_dead_pct": round(naive_pooled_dead_pct, 6),
         "sampling_bias_pp": round(naive_pooled_dead_pct - unbiased_dead_pct, 6),
     }
+    if not measurable:
+        for key in (
+            "dead_neuron_pct",
+            "effective_dead_neuron_pct",
+            "est_dead_neurons",
+            "est_effective_dead_neurons",
+            "naive_pooled_dead_pct",
+            "sampling_bias_pp",
+        ):
+            out[key] = None
+    return out
 
 
 def compute_savings_breakdown(
@@ -648,10 +674,11 @@ def analyze_trellis_tensor(
     """
     Inspect EXL3 / FITQ trellis-quantized linear weights.
 
-    EXL3 stores W_hat ~ diag(svh) @ H @ Q(trellis) @ H^T @ diag(suh).
-    An exact-zero svh entry zeros an entire output channel.
-    An exact-zero suh entry zeros an entire input channel.
-    All-zero trellis tiles indicate dead quantized blocks.
+    EXL3 stores trellis codes between Hadamard rotations, with the diagonal
+    scales svh and suh. Neither scale tells which neurons are dead: svh sits on
+    the other side of down_proj, and suh does not match the dead neurons of the
+    source weights either. Dead-neuron fields are therefore None ("not
+    measurable"), never 0. The svh/suh zero counts are reported as raw facts.
     """
     if trellis_dtype not in ALLOWED_TRELLIS_DTYPES:
         raise ValueError(
@@ -711,8 +738,6 @@ def analyze_trellis_tensor(
         zero_scales = int(np.count_nonzero(sc == 0.0))
 
     n_channels = svh_len if svh_len > 0 else max(1, n_blocks)
-    dead_channels = svh_zeros if svh_len > 0 else dead_blocks
-    eff_dead_channels = dead_channels
 
     rec_norm_mean = float(np.mean(block_norms)) if block_norms is not None and block_norms.size else 0.0
     rec_norm_p05 = float(np.percentile(block_norms, 5)) if block_norms is not None and block_norms.size else 0.0
@@ -728,11 +753,11 @@ def analyze_trellis_tensor(
         "neg_zero_elems": 0,
         "zero_elems": zero_words,
         "neurons": n_channels,
-        "dead_neurons": dead_channels,
-        "effective_dead_neurons": eff_dead_channels,
+        "dead_neurons": None,
+        "effective_dead_neurons": None,
         "blocks32": n_blocks,
         "dead_blocks32": dead_blocks,
-        "dead_bytes": int(round(len(trellis_raw) * (dead_channels / max(1, n_channels)))),
+        "dead_bytes": None,
         "trellis_stats": {
             "dead_blocks": dead_blocks,
             "total_blocks": n_blocks,

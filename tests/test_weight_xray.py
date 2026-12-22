@@ -388,12 +388,64 @@ def test_exl3_fitq_trellis_inspection(tmp_path: Path):
     rep = scan_target(src, mode="exhaustive")
     assert rep["kind"] == "trellis"
     assert rep["format"] == "exl3"
-    assert rep["summary"]["dead_neurons"] == 2
+    assert rep["dead_neurons_measurable"] is False
+    assert rep["summary"]["dead_neurons"] is None
     ts = rep["per_layer"][0]["trellis_stats"]
     assert ts["dead_blocks"] == 2
     assert ts["total_blocks"] == 4
     assert ts["svh_zero_channels"] == 2
     assert ts["suh_zero_channels"] == 1
+
+
+def test_exl3_dead_neurons_are_not_measurable(tmp_path: Path):
+    from weight_xray.cli import _build_audit_summary, _format_audit_stdout, _render_audit_markdown
+    from weight_xray.dot_matrix import render_dot_matrix_svg, render_timeline_dot_matrix_svg
+    from weight_xray.render import format_terminal_report
+
+    src = tmp_path / "exl3_model"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "exl3"}}), encoding="utf-8")
+    # Neither an svh zero nor an all-zero tile may be turned into a dead-neuron count.
+    for svh_first in (0.0, 1.0):
+        trellis = np.ones((4, 16), dtype=np.uint16)
+        svh = np.array([svh_first] + [1.0] * 7, dtype=np.float16)
+        suh = np.ones(4, dtype=np.float16)
+        write_safetensors_file(
+            src / "model.safetensors",
+            {
+                "model.layers.0.mlp.down_proj.trellis": (trellis, "U16"),
+                "model.layers.0.mlp.down_proj.svh": (svh, "F16"),
+                "model.layers.0.mlp.down_proj.suh": (suh, "F16"),
+            },
+        )
+        rep = scan_target(src, mode="exhaustive")
+        assert rep["dead_neurons_measurable"] is False
+        for part in (rep["summary"], rep["unbiased"], rep["per_layer"][0]):
+            assert part["dead_neuron_pct"] is None
+            assert part["effective_dead_neuron_pct"] is None
+        assert rep["savings"]["scope"] == "not_measurable"
+        assert rep["savings"]["ragged_128_gib"] is None
+        assert any("NOT MEASURABLE" in c for c in rep["honest_catches"])
+        assert not any("Clean checkpoint" in c for c in rep["honest_catches"])
+
+        summary = _build_audit_summary(rep)
+        assert summary["dead_neurons_measurable"] is False
+        assert summary["exact_dead_pct"] is None
+        assert summary["effective_dead_pct"] is None
+        markdown = _render_audit_markdown(summary)
+        assert "| Exact Dead Neurons | not measurable |" in markdown
+        assert "| Estimated Pruning Savings (ragged-128) | not measurable |" in markdown
+        stdout_txt = _format_audit_stdout(summary, tmp_path / "out", png_ok=False)
+        assert "exact dead not measurable" in stdout_txt
+        assert "eff. dead not measurable" in stdout_txt
+        assert "ragged-128 not measurable" in stdout_txt
+        assert "Exact dead neurons:     not measurable" in format_terminal_report(rep, ansi=False)
+        assert "DEAD NEURONS NOT MEASURABLE" in render_svg(rep)
+        assert ">0.00%</text>" not in render_dot_matrix_svg(rep).split("NEAR-ZERO (RMS")[0]
+        render_html(rep)
+        timeline = render_timeline_dot_matrix_svg([summary])
+        assert "NOT MEASURABLE" in timeline
+        assert "dead 0.00%" not in timeline
 
 
 def test_format_alignment_guards_and_kl_zero_verify(tmp_path: Path):

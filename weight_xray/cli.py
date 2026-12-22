@@ -24,6 +24,7 @@ from typing import Any
 
 from . import __version__
 from .dot_matrix import render_dot_matrix_png, render_dot_matrix_svg
+from .formats import NOT_MEASURABLE, fmt_pct
 from .health import render_health_markdown, run_health_suite
 from .hf_range import GatedRepoError, RepoNotFoundError, has_hf_token
 from .pruner import FORMAT_ALIGNMENT_SPECS, prune_model
@@ -31,6 +32,14 @@ from .render import format_terminal_report, render_html, render_svg
 from .scanner import scan_target
 from .verifier import verify_pruned_model
 from .web_ui import run_ui
+
+
+def _round_or_none(value: Any) -> float | None:
+    return None if value is None else round(float(value), 6)
+
+
+def _gib(value: Any) -> str:
+    return NOT_MEASURABLE if value is None else f"{float(value):.4f} GiB"
 
 
 def _build_audit_summary(rep: dict[str, Any], status: str = "ok", error_msg: str | None = None) -> dict[str, Any]:
@@ -42,7 +51,7 @@ def _build_audit_summary(rep: dict[str, Any], status: str = "ok", error_msg: str
     worst_layers = sorted(
         per_layer,
         key=lambda l: (
-            float(l.get("effective_dead_neuron_pct", l.get("dead_neuron_pct", 0.0))),
+            float(l.get("effective_dead_neuron_pct", l.get("dead_neuron_pct", 0.0)) or 0.0),
             float((l.get("near_zero") or {}).get("rms_lt_thresh_pct", 0.0)),
             float(l.get("zero_elem_pct", 0.0)),
         ),
@@ -67,8 +76,9 @@ def _build_audit_summary(rep: dict[str, Any], status: str = "ok", error_msg: str
         "layers_scanned": rep.get("layers_scanned", 0),
         "row_sliced_tensors": int(rep.get("row_sliced_tensors", 0) or 0),
         "partial_row_sampling": bool(rep.get("partial_row_sampling", False)),
-        "exact_dead_pct": round(float(u.get("dead_neuron_pct", 0.0)), 6),
-        "effective_dead_pct": round(float(u.get("effective_dead_neuron_pct", 0.0)), 6),
+        "dead_neurons_measurable": rep.get("dead_neurons_measurable", u.get("dead_neuron_pct", 0.0) is not None),
+        "exact_dead_pct": _round_or_none(u.get("dead_neuron_pct", 0.0)),
+        "effective_dead_pct": _round_or_none(u.get("effective_dead_neuron_pct", 0.0)),
         "near_zero_pct": round(float(u["near_zero_rms_pct"]), 6) if u.get("near_zero_rms_pct") is not None else None,
         "zero_elem_pct": round(float(s.get("zero_elem_pct", 0.0)), 6),
         "neg_zero_share_pct": round(float(s.get("neg_zero_share_pct", 0.0)), 4),
@@ -127,12 +137,12 @@ def _render_audit_markdown(summary: dict[str, Any]) -> str:
             "",
             "| Metric | Value |",
             "|---|---|",
-            f"| Exact Dead Neurons | {summary['exact_dead_pct']:.4f}% |",
-            f"| Effective Dead (incl. zero scales) | {summary['effective_dead_pct']:.4f}% |",
+            f"| Exact Dead Neurons | {fmt_pct(summary['exact_dead_pct'])} |",
+            f"| Effective Dead (incl. zero scales) | {fmt_pct(summary['effective_dead_pct'])} |",
             f"| Near-Zero (rms < 1e-4) | {nz} |",
             f"| Zero Elements (+0/-0) | {summary['zero_elem_pct']:.4f}% (-0 share: {summary['neg_zero_share_pct']:.1f}%) |",
-            f"| Estimated Pruning Savings (ragged-128) | {pr['ragged_128_gib']:.4f} GiB |",
-            f"| Estimated Pruning Savings (uniform-128) | {pr['uniform_128_gib']:.4f} GiB |",
+            f"| Estimated Pruning Savings (ragged-128) | {_gib(pr['ragged_128_gib'])} |",
+            f"| Estimated Pruning Savings (uniform-128) | {_gib(pr['uniform_128_gib'])} |",
             "",
         ]
     )
@@ -144,8 +154,8 @@ def _render_audit_markdown(summary: dict[str, Any]) -> str:
         for l in summary["worst_layers"]:
             lnz = f"{l['near_zero_pct']:.4f}%" if l.get("near_zero_pct") is not None else "n/a"
             lines.append(
-                f"| L{int(l['layer']):02d} | {l['dtype']} | {float(l['dead_neuron_pct'] or 0):.4f}% | "
-                f"{float(l['effective_dead_neuron_pct'] or 0):.4f}% | {lnz} | {float(l['zero_elem_pct'] or 0):.4f}% |"
+                f"| L{int(l['layer']):02d} | {l['dtype']} | {fmt_pct(l['dead_neuron_pct'])} | "
+                f"{fmt_pct(l['effective_dead_neuron_pct'])} | {lnz} | {float(l['zero_elem_pct'] or 0):.4f}% |"
             )
         lines.append("")
     if summary.get("honest_catches"):
@@ -260,8 +270,8 @@ def _format_audit_stdout(summary: dict[str, Any], out_dir: Path, png_ok: bool) -
         f"{net_mb:.2f} MB in {elapsed:.2f}s"
     )
     lines.append(
-        f"  metrics: exact dead {float(summary.get('exact_dead_pct', 0.0)):.4f}% | "
-        f"eff. dead {float(summary.get('effective_dead_pct', 0.0)):.4f}% | "
+        f"  metrics: exact dead {fmt_pct(summary.get('exact_dead_pct'))} | "
+        f"eff. dead {fmt_pct(summary.get('effective_dead_pct'))} | "
         f"near-zero {nz_str} | zero-elem {float(summary.get('zero_elem_pct', 0.0)):.4f}% "
         f"(-0 share {float(summary.get('neg_zero_share_pct', 0.0)):.1f}%)"
     )
@@ -271,18 +281,30 @@ def _format_audit_stdout(summary: dict[str, Any], out_dir: Path, png_ok: bool) -
         lines.append(f"  worst layers (top {len(worst)}):")
         for lyr in worst:
             lnz = f"{float(lyr['near_zero_pct']):.2f}%" if lyr.get("near_zero_pct") is not None else "n/a"
+            dead_s = f"{float(lyr['dead_neuron_pct']):6.2f}%" if lyr.get("dead_neuron_pct") is not None else "   n/a "
+            eff_s = (
+                f"{float(lyr['effective_dead_neuron_pct']):6.2f}%"
+                if lyr.get("effective_dead_neuron_pct") is not None
+                else "   n/a "
+            )
             lines.append(
-                f"    L{int(lyr['layer']):02d}  dead {float(lyr.get('dead_neuron_pct') or 0.0):6.2f}% | "
-                f"eff {float(lyr.get('effective_dead_neuron_pct') or 0.0):6.2f}% | "
+                f"    L{int(lyr['layer']):02d}  dead {dead_s} | "
+                f"eff {eff_s} | "
                 f"nz {lnz:>7s} | zero-elem {float(lyr.get('zero_elem_pct') or 0.0):6.2f}%"
             )
 
     pr = summary.get("pruning_estimate") or {}
-    scope_tag = "down_proj only, extrapolated" if pr.get("extrapolated") else "down_proj only, exact"
-    lines.append(
-        f"  prune:   ragged-128 {float(pr.get('ragged_128_gib', 0.0)):.4f} GiB | "
-        f"uniform-128 {float(pr.get('uniform_128_gib', 0.0)):.4f} GiB ({scope_tag})"
-    )
+    if pr.get("scope") == "not_measurable" or pr.get("ragged_128_gib") is None:
+        lines.append(
+            f"  prune:   ragged-128 {_gib(pr.get('ragged_128_gib'))} | "
+            f"uniform-128 {_gib(pr.get('uniform_128_gib'))}"
+        )
+    else:
+        scope_tag = "down_proj only, extrapolated" if pr.get("extrapolated") else "down_proj only, exact"
+        lines.append(
+            f"  prune:   ragged-128 {_gib(pr.get('ragged_128_gib'))} | "
+            f"uniform-128 {_gib(pr.get('uniform_128_gib'))} ({scope_tag})"
+        )
 
     catches = summary.get("honest_catches") or []
     if catches:
@@ -405,7 +427,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     if getattr(args, "quiet", False):
         print(
             f"weight-xray audit [{status.upper()}] {args.target} -> {out_dir} "
-            f"(format={summary['format']}, dead={summary['effective_dead_pct']:.4f}%, "
+            f"(format={summary['format']}, dead={fmt_pct(summary['effective_dead_pct'])}, "
             f"nz={summary['near_zero_pct'] if summary['near_zero_pct'] is not None else 'n/a'}, "
             f"png={'yes' if png_ok else 'no'})"
         )
