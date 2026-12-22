@@ -554,3 +554,183 @@ def test_cli_prune_v040_flags_and_verify(tmp_path: Path, capsys):
     assert rc_fl == 1
     err_txt = capsys.readouterr().err
     assert "uniform" in err_txt
+
+
+def test_deepseek_implicit_shared_expert_width_guard(tmp_path: Path):
+    # DeepSeek-style config: n_shared_experts=2, moe_intermediate_size=64, no explicit
+    # shared_expert_intermediate_size or moe_shared_expert_intermediate_size key.
+    def _make_deepseek(root: Path, routed_alive: list[int]) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        cfg = {
+            "model_type": "deepseek_v3",
+            "hidden_size": 16,
+            "moe_intermediate_size": 64,
+            "n_shared_experts": 2,
+            "hidden_act": "silu",
+        }
+        (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        rng = np.random.default_rng(404)
+        tensors = {}
+        for e, n_alive in enumerate(routed_alive):
+            d = rng.standard_normal((16, 64)).astype(np.float32) * 0.2
+            d[:, n_alive:] = 0.0
+            u = rng.standard_normal((64, 16)).astype(np.float32) * 0.2
+            g = rng.standard_normal((64, 16)).astype(np.float32) * 0.2
+            tensors[f"model.layers.0.mlp.experts.{e}.down_proj.weight"] = (f32_to_bf16_u16(d), "BF16")
+            tensors[f"model.layers.0.mlp.experts.{e}.up_proj.weight"] = (f32_to_bf16_u16(u), "BF16")
+            tensors[f"model.layers.0.mlp.experts.{e}.gate_proj.weight"] = (f32_to_bf16_u16(g), "BF16")
+        sd = rng.standard_normal((16, 128)).astype(np.float32) * 0.2
+        su = rng.standard_normal((128, 16)).astype(np.float32) * 0.2
+        sg = rng.standard_normal((128, 16)).astype(np.float32) * 0.2
+        tensors["model.layers.0.mlp.shared_experts.down_proj.weight"] = (f32_to_bf16_u16(sd), "BF16")
+        tensors["model.layers.0.mlp.shared_experts.up_proj.weight"] = (f32_to_bf16_u16(su), "BF16")
+        tensors["model.layers.0.mlp.shared_experts.gate_proj.weight"] = (f32_to_bf16_u16(sg), "BF16")
+        write_safetensors_file(root / "model.safetensors", tensors)
+
+    # 1. Reducing moe_intermediate_size (64 -> 32) with prune_shared=False must refuse before creating --out
+    src_shrink = tmp_path / "ds_shrink"
+    _make_deepseek(src_shrink, routed_alive=[16, 32])
+    out_refused = tmp_path / "ds_uniform_refused"
+    with pytest.raises(ValueError, match="n_shared_experts"):
+        prune_model(src_shrink, out_refused, mode="exact", layout="uniform", align=16, prune_shared=False)
+    assert not out_refused.exists()
+
+    # 2. Ragged layout still succeeds cleanly when prune_shared=False
+    out_rag = tmp_path / "ds_ragged"
+    prune_model(src_shrink, out_rag, mode="exact", layout="ragged", align=16, prune_shared=False)
+    v_rag = verify_pruned_model(src_shrink, out_rag, samples=8, seed=0)
+    assert v_rag["passed"] is True
+
+    # 3. When global_u_w == orig_w (no width reduction), uniform layout does not false-refuse
+    src_same = tmp_path / "ds_same"
+    _make_deepseek(src_same, routed_alive=[64, 64])
+    out_same = tmp_path / "ds_same_out"
+    prune_model(src_same, out_same, mode="exact", layout="uniform", align=16, prune_shared=False)
+    v_same = verify_pruned_model(src_same, out_same, samples=8, seed=0)
+    assert v_same["passed"] is True
+
+
+def test_streaming_shard_writer_mid_write_cleanup_and_atomic_index(tmp_path: Path, monkeypatch):
+    import os
+    import weight_xray.safetensors_io as st_io
+
+    # 1. Mid-write I/O failure in _flush_shard unlinks the in-flight .tmp file
+    fail_dir = tmp_path / "fail_mid_write"
+    orig_write = st_io._write_safetensors_entries
+
+    def _boom_write(path, entries, metadata=None):
+        Path(path).write_bytes(b"partial shard bytes")
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(st_io, "_write_safetensors_entries", _boom_write)
+    with pytest.raises(OSError, match="simulated disk full"):
+        with st_io.StreamingShardWriter(fail_dir, max_shard_gb=1e-6) as writer:
+            writer.add("t0", np.ones((64, 16), dtype=np.float32), "F32")
+    assert list(fail_dir.glob("*.tmp")) == []
+    assert list(fail_dir.glob("*.safetensors")) == []
+    monkeypatch.setattr(st_io, "_write_safetensors_entries", orig_write)
+
+    # 2. Atomic model.safetensors.index.json write via os.replace from temp file
+    ok_dir = tmp_path / "atomic_idx_ok"
+    replaced_pairs: list[tuple[str, str]] = []
+    real_replace = os.replace
+
+    def _spy_replace(src, dst):
+        replaced_pairs.append((Path(src).name, Path(dst).name))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(st_io.os, "replace", _spy_replace)
+    with st_io.StreamingShardWriter(ok_dir, max_shard_gb=5.0) as writer:
+        writer.add("w", np.ones((4, 4), dtype=np.float32), "F32")
+        writer.finalize()
+    assert (".model.safetensors.index.json.tmp", "model.safetensors.index.json") in replaced_pairs
+    assert list(ok_dir.glob("*.tmp")) == []
+    assert (ok_dir / "model.safetensors.index.json").is_file()
+
+    # 3. Failed index replace cleans up .model.safetensors.index.json.tmp
+    bad_idx_dir = tmp_path / "atomic_idx_fail"
+
+    def _fail_idx_replace(src, dst):
+        if Path(dst).name == "model.safetensors.index.json":
+            raise OSError("simulated index replace error")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(st_io.os, "replace", _fail_idx_replace)
+    with pytest.raises(OSError, match="simulated index replace error"):
+        with st_io.StreamingShardWriter(bad_idx_dir, max_shard_gb=5.0) as writer:
+            writer.add("w", np.ones((4, 4), dtype=np.float32), "F32")
+            writer.finalize()
+    assert not (bad_idx_dir / ".model.safetensors.index.json.tmp").exists()
+
+
+def test_verify_checkpoint_structure_rejects_empty_weight_map(tmp_path: Path):
+    src = tmp_path / "empty_wm_src"
+    _make_dense_gate_up_model(src, layer_alive=[16], orig_w=32, hidden=16)
+    out = tmp_path / "empty_wm_out"
+    prune_model(src, out, mode="exact", layout="uniform", align=16)
+
+    # Overwrite index with empty weight_map and no metadata.total_size
+    (out / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}), encoding="utf-8")
+    res = verify_checkpoint_structure(out)
+    assert res["passed"] is False
+    assert any("empty weight_map" in e for e in res["errors"])
+
+
+def test_error_metrics_all_zero_parity_and_fully_dead_expert(tmp_path: Path):
+    from weight_xray.verifier import _error_metrics
+
+    rng = np.random.default_rng(505)
+    proj = rng.standard_normal((16, 32)).astype(np.float32)
+    z = np.zeros((4, 16), dtype=np.float32)
+    nz = np.ones((4, 16), dtype=np.float32) * 0.5
+
+    m_zero = _error_metrics(z, z, proj)
+    assert m_zero["max_abs_err"] == 0.0
+    assert m_zero["rel_l2"] == 0.0
+    assert m_zero["cosine_sim"] == 1.0
+
+    m_mismatch = _error_metrics(z, nz, proj)
+    assert m_mismatch["max_abs_err"] > 0.0
+    assert m_mismatch["cosine_sim"] == 0.0
+
+    # End-to-end: 100%-dead expert (0 alive neurons) must verify as PASS
+    src = tmp_path / "all_dead_exp_src"
+    _make_moe3d_gate_up_model(src, layer_expert_alive=[[0, 16]], orig_w=32, hidden=16)
+    out = tmp_path / "all_dead_exp_out"
+    prune_model(src, out, mode="exact", layout="uniform", align=16)
+    v = verify_pruned_model(src, out, samples=8, seed=0)
+    assert v["passed"] is True
+    assert v["min_cosine_sim"] >= 0.999999
+
+
+def test_moe3d_verify_discovers_e_tot_header_only(tmp_path: Path, monkeypatch):
+    import weight_xray.verifier as verifier_mod
+
+    src = tmp_path / "moe3d_hdr_only_src"
+    # 4 layers x 4 experts = 16 total experts
+    _make_moe3d_gate_up_model(
+        src,
+        layer_expert_alive=[[16, 16, 16, 16]] * 4,
+        orig_w=32,
+        hidden=16,
+    )
+    out = tmp_path / "moe3d_hdr_only_out"
+    prune_model(src, out, mode="exact", layout="uniform", align=16)
+
+    read_orig_down_keys: list[str] = []
+    real_read_raw = verifier_mod.read_tensor_raw
+
+    def _spy_read_raw(path, key, header_cache=None):
+        if Path(path).parent == src and key.endswith(".experts.down_proj"):
+            read_orig_down_keys.append(key)
+        return real_read_raw(path, key, header_cache=header_cache)
+
+    monkeypatch.setattr(verifier_mod, "read_tensor_raw", _spy_read_raw)
+    # samples=2 across 16 targets picks indices [0, 15] -> only Layer 0 and Layer 3!
+    v = verify_pruned_model(src, out, samples=2, seed=0)
+    assert v["passed"] is True
+    assert v["samples_checked"] == 2
+    assert set(read_orig_down_keys) == {
+        "model.layers.0.mlp.experts.down_proj",
+        "model.layers.3.mlp.experts.down_proj",
+    }

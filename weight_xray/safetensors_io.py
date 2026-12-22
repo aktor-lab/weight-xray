@@ -391,11 +391,19 @@ class StreamingShardWriter:
         idx = len(self._tmp_shards) + 1
         tmp_path = self.out_dir / f".model-shard-{idx:05d}.safetensors.tmp"
         keys = sorted(self._pending.keys())
-        file_bytes, payload_bytes, sha256_hex = _write_safetensors_entries(
-            tmp_path,
-            self._pending,
-            metadata=self.metadata,
-        )
+        try:
+            file_bytes, payload_bytes, sha256_hex = _write_safetensors_entries(
+                tmp_path,
+                self._pending,
+                metadata=self.metadata,
+            )
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
         self._tmp_shards.append(
             {
                 "tmp_path": tmp_path,
@@ -416,9 +424,17 @@ class StreamingShardWriter:
             self._flush_shard()
         if not self._tmp_shards:
             tmp_path = self.out_dir / ".model-shard-00001.safetensors.tmp"
-            file_bytes, payload_bytes, sha256_hex = _write_safetensors_entries(
-                tmp_path, {}, metadata=self.metadata
-            )
+            try:
+                file_bytes, payload_bytes, sha256_hex = _write_safetensors_entries(
+                    tmp_path, {}, metadata=self.metadata
+                )
+            except Exception:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                raise
             self._tmp_shards.append(
                 {
                     "tmp_path": tmp_path,
@@ -455,8 +471,18 @@ class StreamingShardWriter:
             "weight_map": sorted_weight_map,
         }
         idx_path = self.out_dir / "model.safetensors.index.json"
+        idx_tmp = self.out_dir / ".model.safetensors.index.json.tmp"
         idx_bytes_raw = (json.dumps(index_data, indent=2) + "\n").encode("utf-8")
-        idx_path.write_bytes(idx_bytes_raw)
+        try:
+            idx_tmp.write_bytes(idx_bytes_raw)
+            os.replace(idx_tmp, idx_path)
+        except Exception:
+            if idx_tmp.exists():
+                try:
+                    idx_tmp.unlink()
+                except OSError:
+                    pass
+            raise
         idx_sha256 = hashlib.sha256(idx_bytes_raw).hexdigest()
 
         self._finalized = True

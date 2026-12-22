@@ -64,8 +64,13 @@ def _error_metrics(ref: np.ndarray, cand: np.ndarray, proj_head: np.ndarray) -> 
     rel_l2 = float(np.linalg.norm(diff) / ref_norm)
     r_flat = ref64.reshape(-1)
     c_flat = cand64.reshape(-1)
-    denom = max(float(np.linalg.norm(r_flat) * np.linalg.norm(c_flat)), 1e-24)
-    cos = float(np.dot(r_flat, c_flat) / denom)
+    r_norm = float(np.linalg.norm(r_flat))
+    c_norm = float(np.linalg.norm(c_flat))
+    if r_norm == 0.0 and c_norm == 0.0:
+        cos = 1.0
+    else:
+        denom = max(r_norm * c_norm, 1e-24)
+        cos = float(np.dot(r_flat, c_flat) / denom)
 
     l_ref = ref @ proj_head
     l_cand = cand @ proj_head
@@ -163,6 +168,8 @@ def verify_checkpoint_structure(pruned_dir: str | Path) -> dict[str, Any]:
         try:
             idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
             weight_map = dict(idx_data.get("weight_map") or {})
+            if not weight_map:
+                errors.append("model.safetensors.index.json has an empty weight_map")
             meta = idx_data.get("metadata") or {}
             if "total_size" in meta and meta["total_size"] is not None:
                 meta_total = int(meta["total_size"])
@@ -489,8 +496,13 @@ def _run_full_logits_check(
     rel_l2 = float(np.linalg.norm(diff) / ref_norm)
     r_flat = ref64.reshape(-1)
     c_flat = cand64.reshape(-1)
-    denom = max(float(np.linalg.norm(r_flat) * np.linalg.norm(c_flat)), 1e-24)
-    cos = float(np.dot(r_flat, c_flat) / denom)
+    r_norm = float(np.linalg.norm(r_flat))
+    c_norm = float(np.linalg.norm(c_flat))
+    if r_norm == 0.0 and c_norm == 0.0:
+        cos = 1.0
+    else:
+        denom = max(r_norm * c_norm, 1e-24)
+        cos = float(np.dot(r_flat, c_flat) / denom)
     log_p = _log_softmax(ref64)
     log_q = _log_softmax(cand64)
     p = np.exp(log_p)
@@ -587,8 +599,12 @@ def verify_pruned_model(
                 targets.append(("moe_2d", L, E))
     elif orig_plan.kind == "moe_3d":
         for L in orig_plan.layer_ids:
-            d_orig = read_f32(orig_root, orig_wm, orig_hdrs, orig_plan.fused_down[L])
-            for E in range(d_orig.shape[0]):
+            dk = orig_plan.fused_down[L]
+            sh_path = str(resolve_shard_path(orig_root, orig_wm[dk]))
+            if sh_path not in orig_hdrs:
+                orig_hdrs[sh_path] = parse_safetensors_header(sh_path)
+            e_tot = int(orig_hdrs[sh_path][1][dk]["shape"][0])
+            for E in range(e_tot):
                 targets.append(("moe_3d", L, E))
 
     if len(targets) > samples:

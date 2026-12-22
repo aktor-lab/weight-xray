@@ -1090,6 +1090,27 @@ def prune_model(
     if not dry_run:
         # Validate config update before touching disk so mismatches never leave partial outputs
         if layout == "uniform":
+            target_cfg = cfg.get("llm_config") or cfg.get("text_config") or cfg
+            n_shared_raw = target_cfg.get("n_shared_experts")
+            if (
+                not prune_shared
+                and plan.shared_down
+                and n_shared_raw is not None
+                and int(n_shared_raw) > 0
+                and "shared_expert_intermediate_size" not in target_cfg
+                and "moe_shared_expert_intermediate_size" not in target_cfg
+                and any(global_u_w < int(lp["orig_w"]) for lp in layer_plans)
+            ):
+                orig_w_ref = max(int(lp["orig_w"]) for lp in layer_plans)
+                raise ValueError(
+                    f"Refusing --layout uniform without --prune-shared: config.json defines "
+                    f"n_shared_experts={int(n_shared_raw)} without an explicit "
+                    "shared_expert_intermediate_size or moe_shared_expert_intermediate_size key. "
+                    f"Reducing moe_intermediate_size from {orig_w_ref} to {global_u_w} would break "
+                    "the implicit moe_intermediate_size * n_shared_experts shared-expert width "
+                    "while shared_expert tensors remain unpruned. "
+                    "Pass --prune-shared or use --layout ragged / --layout per-layer."
+                )
             new_cfg = _update_config(cfg, plan.kind, global_u_w, shared_width=global_shared_w)
         else:
             new_cfg = json.loads(json.dumps(cfg))
