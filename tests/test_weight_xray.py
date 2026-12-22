@@ -1372,3 +1372,246 @@ def test_quick_scan_report_carries_the_sample_note(tmp_path: Path):
     exact = scan_target(src, mode="exhaustive")
     assert exact["sampling"]["complete"] is True
     assert not any("Sample, not a full count" in c for c in exact["honest_catches"])
+
+
+def _write_q8_gguf_custom(path: Path, rows: int, cols: int, partial_zero_col: bool = False) -> None:
+    def gguf_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    n_blocks_row = cols // 32
+    # Build one reusable live block and row payload via numpy for speed
+    base_row = np.empty((n_blocks_row, 34), dtype=np.uint8)
+    base_row[:, 0:2] = np.frombuffer(struct.pack("<e", 1.0), dtype=np.uint8)
+    base_row[:, 2:] = 2  # int8(2)
+    payload = bytearray()
+    for r in range(rows):
+        row_buf = base_row.copy()
+        row_buf[0, 2] = 0  # col 0 dead across all rows
+        if partial_zero_col and r < rows // 2:
+            row_buf[0, 3] = 0  # col 1 zero only in first half of rows
+        payload += row_buf.tobytes()
+
+    hdr = bytearray()
+    hdr += b"GGUF" + struct.pack("<IQQ", 3, 1, 0)
+    hdr += gguf_str("blk.0.ffn_down.weight")
+    hdr += struct.pack("<I", 2) + struct.pack("<QQ", cols, rows)
+    hdr += struct.pack("<IQ", 8, 0)  # Q8_0, offset 0
+    hdr += bytes((32 - (len(hdr) % 32)) % 32)
+    path.write_bytes(bytes(hdr) + bytes(payload))
+
+
+def test_gguf_quick_mode_8_row_floor_and_low_row_catch(tmp_path: Path):
+    # 1. Wide layer (row_bytes = 34,816 B > 32 KiB): quick mode must sample 8 rows (not 1-2).
+    p_wide = tmp_path / "wide_32k.gguf"
+    _write_q8_gguf_custom(p_wide, rows=12, cols=32768, partial_zero_col=True)
+    rep_wide = scan_target(p_wide, mode="quick")
+    assert rep_wide["layers_scanned"] == 1
+    assert rep_wide["per_layer"][0]["sampled_rows"] == 8
+    assert rep_wide["summary"]["dead_neurons"] == 1
+    assert not any("Low GGUF row coverage" in c for c in rep_wide["honest_catches"])
+
+    # 2. Extra-wide row > 64 KiB (row_bytes = 69,632 B): must NOT be skipped and must sample 8 rows.
+    p_gt64k = tmp_path / "wide_64k.gguf"
+    _write_q8_gguf_custom(p_gt64k, rows=10, cols=65536)
+    rep_gt64k = scan_target(p_gt64k, mode="quick")
+    assert rep_gt64k["layers_scanned"] == 1
+    assert rep_gt64k["per_layer"][0]["sampled_rows"] == 8
+    assert rep_gt64k["summary"]["dead_neurons"] == 1
+
+    # 3. Ultra-wide row > 128 KiB (row_bytes = 278,528 B): 1 MiB ceiling caps to 3 rows (< 8) -> honest catch.
+    p_giant = tmp_path / "giant_256k.gguf"
+    _write_q8_gguf_custom(p_giant, rows=10, cols=262144)
+    rep_giant = scan_target(p_giant, mode="quick")
+    assert rep_giant["layers_scanned"] == 1
+    assert rep_giant["per_layer"][0]["sampled_rows"] == 3
+    assert any("Low GGUF row coverage" in c for c in rep_giant["honest_catches"])
+
+
+def test_pruner_hardening_git_symlinks_file_overlap_and_mixed_fp8(tmp_path: Path):
+    # 1. Auxiliary copy skips .git/ and external symlinks, but allows HF cache blobs/ symlinks.
+    hf_repo = tmp_path / "models--org--demo"
+    blobs = hf_repo / "blobs"
+    blobs.mkdir(parents=True)
+    blob_tok = blobs / "sha256_tokenizer"
+    blob_tok.write_text('{"hf_blob": true}', encoding="utf-8")
+
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+
+    snap = hf_repo / "snapshots" / "rev1"
+    _make_synthetic_moe(snap, dtype="BF16")
+    (snap / ".git").mkdir()
+    (snap / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (snap / "tokenizer.json").symlink_to(blob_tok)
+    (snap / "leak.txt").symlink_to(outside)
+
+    # 2. --out overlap checked against Path(root).resolve() even when passed a .safetensors file path.
+    st_file = snap / "model.safetensors"
+    with pytest.raises(ValueError, match="same directory"):
+        prune_model(st_file, snap, mode="exact", layout="uniform", align=16)
+    with pytest.raises(ValueError, match="inside the source"):
+        prune_model(st_file, snap / "nested_out", mode="exact", layout="uniform", align=16)
+    with pytest.raises(ValueError, match="parent directory"):
+        prune_model(st_file, hf_repo, mode="exact", layout="uniform", align=16)
+
+    out = tmp_path / "pruned_clean"
+    rec = prune_model(st_file, out, mode="exact", layout="uniform", align=16)
+    copied = {f["path"] for f in rec["copied_files"]}
+    assert "tokenizer.json" in copied
+    assert (out / "tokenizer.json").read_text(encoding="utf-8") == '{"hf_blob": true}'
+    assert not (out / ".git").exists()
+    assert not (out / "leak.txt").exists()
+    assert ".git/config" not in copied
+    assert "leak.txt" not in copied
+
+    # 3. Per-layer FP8 refusal on layer 1 (layer 0 is BF16) for dense, moe_2d, and moe_3d.
+    bf_d = np.full((16, 32), 0x3F80, dtype=np.uint16)
+    fp8_d = np.full((16, 32), 0x38, dtype=np.uint8)
+
+    dense_mix = tmp_path / "dense_mixed_fp8"
+    dense_mix.mkdir()
+    (dense_mix / "config.json").write_text(json.dumps({"model_type": "llama", "hidden_size": 16}), encoding="utf-8")
+    write_safetensors_file(
+        dense_mix / "model.safetensors",
+        {
+            "model.layers.0.mlp.down_proj.weight": (bf_d, "BF16"),
+            "model.layers.1.mlp.down_proj.weight": (fp8_d, "F8_E4M3"),
+        },
+    )
+    with pytest.raises(ValueError, match="FP8-quantized"):
+        prune_model(dense_mix, tmp_path / "dense_mix_out", layout="uniform", align=16, dry_run=True)
+
+    moe2d_mix = tmp_path / "moe2d_mixed_fp8"
+    moe2d_mix.mkdir()
+    (moe2d_mix / "config.json").write_text(json.dumps({"model_type": "mixtral", "hidden_size": 16}), encoding="utf-8")
+    write_safetensors_file(
+        moe2d_mix / "model.safetensors",
+        {
+            "model.layers.0.block_sparse_moe.experts.0.w2.weight": (bf_d, "BF16"),
+            "model.layers.1.block_sparse_moe.experts.0.w2.weight": (fp8_d, "F8_E5M2"),
+        },
+    )
+    with pytest.raises(ValueError, match="FP8-quantized"):
+        prune_model(moe2d_mix, tmp_path / "moe2d_mix_out", layout="uniform", align=16, dry_run=True)
+
+    moe3d_mix = tmp_path / "moe3d_mixed_fp8"
+    moe3d_mix.mkdir()
+    (moe3d_mix / "config.json").write_text(json.dumps({"model_type": "qwen2_moe", "hidden_size": 16}), encoding="utf-8")
+    write_safetensors_file(
+        moe3d_mix / "model.safetensors",
+        {
+            "model.layers.0.mlp.experts.down_proj.weight": (np.stack([bf_d, bf_d], axis=0), "BF16"),
+            "model.layers.1.mlp.experts.down_proj.weight": (np.stack([fp8_d, fp8_d], axis=0), "F8_E4M3"),
+        },
+    )
+    with pytest.raises(ValueError, match="FP8-quantized"):
+        prune_model(moe3d_mix, tmp_path / "moe3d_mix_out", layout="uniform", align=16, dry_run=True)
+
+
+def test_web_ui_host_allowed_rejects_at_and_slash():
+    import http.client
+
+    srv = create_server(host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        for bad_host in (
+            f"evil.example@127.0.0.1:{port}",
+            f"127.0.0.1:{port}/evil",
+            "127.0.0.1\\evil",
+            "evil.example",
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.putrequest("GET", "/api/health", skip_host=True)
+            conn.putheader("Host", bad_host)
+            conn.endheaders()
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            assert resp.status == 403, f"Expected 403 for Host={bad_host!r}, got {resp.status}"
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.putrequest("GET", "/api/health", skip_host=True)
+        conn.putheader("Host", f"127.0.0.1:{port}")
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cli_audit_handles_budget_exceeded_cleanly(tmp_path: Path, monkeypatch, capsys):
+    import weight_xray.cli as cli_mod
+    from weight_xray.hf_range import BudgetExceededError
+
+    def _boom(**kwargs):
+        raise BudgetExceededError(cap_bytes=1024, requested=4096)
+
+    monkeypatch.setattr(cli_mod, "scan_target", _boom)
+    out = tmp_path / "audit_budget"
+    rc = cli_mod.main(["audit", "org/huge-model", "--out", str(out), "--max-gb", "0.001"])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "BUDGET_EXCEEDED" in stdout
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "budget_exceeded"
+    assert "budget exceeded" in (summary["error"] or "").lower()
+    assert (out / "REPORT.md").exists()
+    assert (out / "report.html").exists()
+    assert (out / "dot_matrix.svg").exists()
+
+
+def test_trellis_sibling_fetches_respect_byte_tracker(monkeypatch):
+    import weight_xray.scanner as scanner_mod
+    from weight_xray.hf_range import BudgetExceededError, ByteTracker
+
+    trellis = np.ones((4, 16), dtype=np.uint16).tobytes()  # 128 B
+    svh = np.ones(64, dtype=np.float16).tobytes()          # 128 B
+    suh = np.ones(64, dtype=np.float16).tobytes()          # 128 B
+    scale = np.ones(64, dtype=np.float16).tobytes()        # 128 B
+    blobs = {
+        "model.layers.0.mlp.down_proj.trellis": (trellis, "U16", [4, 16]),
+        "model.layers.0.mlp.down_proj.svh": (svh, "F16", [64]),
+        "model.layers.0.mlp.down_proj.suh": (suh, "F16", [64]),
+        "model.layers.0.mlp.down_proj.scale": (scale, "F16", [64]),
+    }
+    payload = bytearray()
+    meta: dict[str, dict[str, object]] = {}
+    for k, (raw, dt, shp) in blobs.items():
+        s0 = len(payload)
+        payload += raw
+        meta[k] = {"dtype": dt, "shape": shp, "data_offsets": [s0, len(payload)]}
+    wm = {k: "model.safetensors" for k in meta}
+    cfg = {"quantization_config": {"quant_method": "exl3"}}
+    fetched: list[str] = []
+
+    class _FakeTrellisClient:
+        def __init__(self, repo_id: str, revision: str = "main", cap_bytes: int = 0, workers: int = 8):
+            # Strict 200-byte cap: fits .trellis alone (128 B), NOT .trellis + siblings (512 B)
+            self.tracker = ByteTracker(200)
+            self.workers = workers
+
+        def fetch_index(self):
+            return dict(wm), dict(cfg)
+
+        def ensure_headers(self, shards):
+            return {"model.safetensors": (0, meta)}
+
+        def fetch_tensor_raw(self, shard, info, reserved=False):
+            s0, s1 = info["data_offsets"]
+            data = bytes(payload[s0:s1])
+            if not self.tracker.add_checked(len(data)):
+                raise BudgetExceededError(self.tracker.cap, len(data))
+            fetched.append(f"{s0}:{s1}")
+            return data
+
+    monkeypatch.setattr(scanner_mod, "HFRangeClient", _FakeTrellisClient)
+    rep = scanner_mod.scan_target("fake-org/exl3-tight", mode="quick", max_gb=0.001)
+    assert rep["kind"] == "trellis"
+    assert rep["layers_scanned"] == 0
+    assert fetched == []
+    assert rep["network_bytes_downloaded"] == 0

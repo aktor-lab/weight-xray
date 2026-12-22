@@ -1,6 +1,6 @@
 ![weight-xray](assets/social-preview.png)
 
-# weight-xray v0.3.1
+# weight-xray v0.3.2
 
 **Deterministic 7-scan forensic health suite, dead-weight scanner, and lossless pruner for open-weight LLMs without downloading full shards.** Every number with a receipt.
 
@@ -131,7 +131,7 @@ Dogfooding with `Qwen4-35B-A3B` immediately caught two real JSON-reporting frict
 6. **Prune BEFORE quantizing.** Quantization into `EXL3` (Hadamard rotation + trellis) or `GGUF` superblocks masks dead columns, and repacking column-major `MXFP4`/`NVFP4` shifts UE8M0/FP8 block scales (~4% relative L2 weight error), so `prune` refuses packed FP4 unless `--allow-reblock` is passed explicitly.
 7. **GGUF dead-neuron percentages are row-sampled column estimates.** Quantization blocks (32/256 contiguous input channels in one output row) are not neurons; `weight-xray` reports all-zero quant blocks separately as `zero_quant_blocks` and only counts full input-channel columns that decode to zero across sampled complete rows. Compare GGUF estimates to safetensors exhaustive numbers only with that coverage difference in mind.
 8. **`verify` is an MLP-block parity check, not full-model logits.** It compares sampled MLP/MoE expert blocks on synthetic Gaussian and sparse-Laplace probes; it does not load the causal LM or check Hugging Face end-to-end logits. Ragged prune output is a custom manifest layout, not a stock Transformers checkpoint; uniform output copies auxiliary tokenizer/config/code files unchanged.
-9. **`--max-gb` is a strict network byte cap.** Metadata, headers, and tensor ranges all count toward the cap; exceeding it returns a `budget_exceeded` health record or a CLI error. The Web UI rejects cross-origin/non-JSON scan requests.
+9. **`--max-gb` is a strict network byte cap.** Metadata, headers, and tensor ranges all count toward the cap; exceeding it writes a `budget_exceeded` record in `audit`/`health` or returns a CLI error in `scan`. The Web UI rejects cross-origin/non-JSON scan requests and non-loopback `Host` headers.
 
 ---
 
@@ -166,4 +166,8 @@ All 7 checks preserve the same zero-shard-download HTTP-Range architecture and r
 
 ## License & Credits
 
-MIT License. Equal credit to **Lasse (`@lasse_ai` / `Maxrio9`)** and **Niklas Lenz (`@niklaslenz_ai` / `Nipale-ai`)** at **Aktor Lab (`@AktorLab`)**.
+MIT License. Built by **Lasse (`@lasse_ai` / `Maxrio9`)** and **Niklas Lenz (`@niklaslenz_ai` / `Nipale-ai`)** at **Aktor Lab (`@AktorLab`)**.
+
+Community credits:
+- **`@adamheimann`** for independently spotting the `NemoChonk-Flash` dead-neuron collapse.
+- **`@kdqemre`** (PR #1: GGUF column-wise dead-neuron metric, strict `--max-gb`, redirect/Web UI/pruner hardening).

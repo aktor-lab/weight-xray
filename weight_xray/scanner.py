@@ -224,7 +224,11 @@ def _scan_gguf_with_sampling(
     chosen = [down_tensors[i] for i in idxs]
 
     # Total complete-row sample budget per layer tensor (spread over rows/experts).
+    # Guarantee a minimum 8-row floor per sampled layer bounded by a 1 MiB ceiling
+    # so wide Q6_K/Q8_0 layers do not false-positive from 1-2 row samples or get skipped.
     sample_cap = 64 * 1024 if mode == "quick" else (256 * 1024 if mode == "deep" else 1024 * 1024)
+    min_rows = 8
+    max_layer_cap = 1024 * 1024
 
     per_layer: list[dict[str, Any]] = []
     layer_alive_widths: list[dict[str, Any]] = []
@@ -261,11 +265,16 @@ def _scan_gguf_with_sampling(
         if cols <= 0 or rows <= 0 or n_exp <= 0 or cols % elems_per_blk != 0:
             continue
         row_bytes = (cols // elems_per_blk) * b_per_blk
-        if row_bytes <= 0 or row_bytes > sample_cap:
+        if row_bytes <= 0:
+            continue
+        layer_cap = min(max_layer_cap, max(sample_cap, min(rows, min_rows) * row_bytes))
+        if row_bytes > layer_cap:
             continue
 
-        max_rows_total = max(1, sample_cap // row_bytes)
-        max_experts = max(1, min(n_exp, int(budget["p1_experts"]), max_rows_total))
+        max_rows_total = max(1, layer_cap // row_bytes)
+        target_rows_per_exp = min(rows, min_rows)
+        max_experts_by_rows = max(1, max_rows_total // max(1, target_rows_per_exp))
+        max_experts = max(1, min(n_exp, int(budget["p1_experts"]), max_experts_by_rows))
         selected_exps = _pick_even(list(range(n_exp)), max_experts)
         if not selected_exps:
             continue
@@ -305,7 +314,10 @@ def _scan_gguf_with_sampling(
                 if net_bytes_fn is not None and net_bytes_fn() + read_len > cap_bytes:
                     break
                 off = tensor_off + (E * rows + r0) * row_bytes
-                raw = fetch_range(shard, off, read_len)
+                try:
+                    raw = fetch_range(shard, off, read_len)
+                except BudgetExceededError:
+                    break
                 if len(raw) < read_len:
                     break
                 decoded = decode_gguf_to_f32(raw, tname)
@@ -490,6 +502,18 @@ def _scan_gguf_with_sampling(
             "GGUF dead-neuron percentages are column estimates from evenly distributed sampled "
             "complete rows; quant-block zero counts are reported separately as zero_quant_blocks "
             "and are not counted as dead neurons."
+        )
+    low_row_layers = [
+        p
+        for p in per_layer
+        if p["sampled_rows"] < min(min_rows, p["rows_per_expert"]) * p["sampled_experts"]
+    ]
+    if low_row_layers:
+        min_seen = min(p["sampled_rows"] for p in low_row_layers)
+        catches.append(
+            f"Low GGUF row coverage: {len(low_row_layers)} sampled layer(s) read fewer than {min_rows} complete rows "
+            f"(minimum {min_seen} rows due to the 1 MiB per-layer ceiling or --max-gb cap); "
+            "dead-column percentages may over-report random quant zeros."
         )
     if tot_zero_blocks > 0:
         catches.append(
@@ -1085,9 +1109,12 @@ def scan_target(
             eb = total_b // E_tot
             chosen_e = _pick_even(list(range(E_tot)), budget["p1_experts"])
             for E in chosen_e:
-                if is_remote and client is not None and client.tracker.get() > 0 and not client.tracker.can_fit(eb):
+                if is_remote and client is not None and not client.tracker.can_fit(eb):
                     break
-                raw, _, _ = fetch_slice_raw(k, hdrs, E * eb, (E + 1) * eb)
+                try:
+                    raw, _, _ = fetch_slice_raw(k, hdrs, E * eb, (E + 1) * eb)
+                except BudgetExceededError:
+                    break
                 eff_cols = sub_shape[1] * 2 if st_dtype in ("U8", "I8") else sub_shape[1]
                 out_axis = _resolve_out_axis((sub_shape[0], eff_cols), plan.hidden_size, default_axis=0)
                 recs_by_layer[L][E] = analyze_tensor(
@@ -1117,23 +1144,35 @@ def scan_target(
         hdrs = ensure_shard_headers(needed_shards)
         for idx_i, (L, E, prefix) in enumerate(t_items):
             tkey = prefix + ".trellis"
-            sh = wm[tkey]
-            info = hdrs[sh][1][tkey]
-            sz = info["data_offsets"][1] - info["data_offsets"][0]
-            if is_remote and client is not None and client.tracker.get() > 0 and not client.tracker.can_fit(sz):
-                continue
-            t_raw, t_dt, t_shape = fetch_raw_and_info(tkey, hdrs)
-            svh_raw = svh_dt = None
-            suh_raw = suh_dt = None
-            sc_raw = sc_dt = None
-            if (prefix + ".svh") in wm:
-                svh_raw, svh_dt, _ = fetch_raw_and_info(prefix + ".svh", hdrs)
-            if (prefix + ".suh") in wm:
-                suh_raw, suh_dt, _ = fetch_raw_and_info(prefix + ".suh", hdrs)
+            svh_key = (prefix + ".svh") if (prefix + ".svh") in wm else None
+            suh_key = (prefix + ".suh") if (prefix + ".suh") in wm else None
+            sc_key = None
             for sc_suf in (".trellis_scale", ".scale"):
                 if (prefix + sc_suf) in wm:
-                    sc_raw, sc_dt, _ = fetch_raw_and_info(prefix + sc_suf, hdrs)
+                    sc_key = prefix + sc_suf
                     break
+
+            item_keys = [k for k in (tkey, svh_key, suh_key, sc_key) if k is not None]
+            total_item_sz = 0
+            for ik in item_keys:
+                iinfo = hdrs[wm[ik]][1][ik]
+                total_item_sz += iinfo["data_offsets"][1] - iinfo["data_offsets"][0]
+            if is_remote and client is not None and not client.tracker.can_fit(total_item_sz):
+                continue
+
+            try:
+                t_raw, t_dt, t_shape = fetch_raw_and_info(tkey, hdrs)
+                svh_raw = svh_dt = None
+                suh_raw = suh_dt = None
+                sc_raw = sc_dt = None
+                if svh_key is not None:
+                    svh_raw, svh_dt, _ = fetch_raw_and_info(svh_key, hdrs)
+                if suh_key is not None:
+                    suh_raw, suh_dt, _ = fetch_raw_and_info(suh_key, hdrs)
+                if sc_key is not None:
+                    sc_raw, sc_dt, _ = fetch_raw_and_info(sc_key, hdrs)
+            except BudgetExceededError:
+                continue
             recs_by_layer[L][E] = analyze_trellis_tensor(
                 t_raw,
                 t_dt,

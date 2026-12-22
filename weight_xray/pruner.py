@@ -198,6 +198,25 @@ def validate_format_alignment(target_format: str, align: int) -> dict[str, Any]:
     }
 
 
+def _is_hf_cache_blob(resolved: Path, source_root_res: Path) -> bool:
+    """Allow symlinks targeting Hugging Face cache blobs/ directories for this repo."""
+    if resolved.parent.name != "blobs":
+        return False
+    blob_root = resolved.parent.parent
+    if blob_root == blob_root.parent:
+        return False
+    return blob_root in source_root_res.parents or blob_root == source_root_res.parent
+
+
+def _refuse_fp8_dtype(dt: str, key: str) -> None:
+    if dt in ("F8_E4M3", "F8_E5M2"):
+        raise ValueError(
+            f"Refusing to prune FP8-quantized weights ('{key}', dtype={dt}): "
+            "sibling block scales would become stale. "
+            "Prune source BF16/F16/F32 weights before quantizing."
+        )
+
+
 def prune_model(
     local_dir: str | Path,
     out_dir: str | Path,
@@ -224,15 +243,17 @@ def prune_model(
 
     src_res = Path(local_dir).resolve()
     out_res = Path(out_dir).resolve()
-    if not dry_run:
-        if out_res == src_res:
-            raise ValueError("--out must not be the same directory as the source model directory")
-        if src_res in out_res.parents:
-            raise ValueError("--out must not be inside the source model directory")
-        if out_res in src_res.parents:
-            raise ValueError("--out must not be a parent directory of the source model directory")
-
     root, wm, cfg = load_local_safetensors_index(local_dir)
+    root_res = Path(root).resolve()
+    if not dry_run:
+        for base_res in (root_res, src_res):
+            if out_res == base_res:
+                raise ValueError("--out must not be the same directory as the source model directory")
+            if base_res in out_res.parents:
+                raise ValueError("--out must not be inside the source model directory")
+            if out_res in base_res.parents:
+                raise ValueError("--out must not be a parent directory of the source model directory")
+
     plan = detect_model_plan(wm, cfg)
     if plan.kind == "unknown" or not plan.layer_ids:
         raise ValueError(f"No supported Dense/MoE MLP weights found in {local_dir}")
@@ -350,6 +371,7 @@ def prune_model(
             gk = plan.dense_gate.get(L)
             down_arr, dt = get_tensor(dk)
             handled_keys.add(dk)
+            _refuse_fp8_dtype(dt, dk)
             if dt in ("U8", "I8") and not allow_reblock:
                 raise ValueError(f"Packed dtype {dt} requires --allow-reblock")
             d_skey, d_sc_arr, d_sc_dt = get_mxfp4_scale(dk, down_arr, dt)
@@ -368,6 +390,9 @@ def prune_model(
             if uk is not None:
                 up_arr, u_dt = get_tensor(uk)
                 handled_keys.add(uk)
+                _refuse_fp8_dtype(u_dt, uk)
+                if u_dt in ("U8", "I8") and not allow_reblock:
+                    raise ValueError(f"Packed dtype {u_dt} requires --allow-reblock")
                 u_skey, u_sc_arr, u_sc_dt = get_mxfp4_scale(uk, up_arr, u_dt)
                 if u_skey is not None:
                     handled_keys.add(u_skey)
@@ -384,6 +409,9 @@ def prune_model(
             if gk is not None:
                 gate_arr, g_dt = get_tensor(gk)
                 handled_keys.add(gk)
+                _refuse_fp8_dtype(g_dt, gk)
+                if g_dt in ("U8", "I8") and not allow_reblock:
+                    raise ValueError(f"Packed dtype {g_dt} requires --allow-reblock")
                 g_skey, g_sc_arr, g_sc_dt = get_mxfp4_scale(gk, gate_arr, g_dt)
                 if g_skey is not None:
                     handled_keys.add(g_skey)
@@ -470,6 +498,7 @@ def prune_model(
                 dk = plan.routed_down[L][E]
                 down_arr, dt = get_tensor(dk)
                 handled_keys.add(dk)
+                _refuse_fp8_dtype(dt, dk)
                 if dt in ("U8", "I8") and not allow_reblock:
                     raise ValueError(f"Packed dtype {dt} requires --allow-reblock")
                 d_skey, d_sc_arr, d_sc_dt = get_mxfp4_scale(dk, down_arr, dt)
@@ -489,6 +518,9 @@ def prune_model(
                 if uk is not None:
                     up_arr, u_dt = get_tensor(uk)
                     handled_keys.add(uk)
+                    _refuse_fp8_dtype(u_dt, uk)
+                    if u_dt in ("U8", "I8") and not allow_reblock:
+                        raise ValueError(f"Packed dtype {u_dt} requires --allow-reblock")
                     u_skey, u_sc_arr, _ = get_mxfp4_scale(uk, up_arr, u_dt)
                     if u_skey is not None:
                         handled_keys.add(u_skey)
@@ -503,6 +535,9 @@ def prune_model(
                 if gk is not None:
                     gate_arr, g_dt = get_tensor(gk)
                     handled_keys.add(gk)
+                    _refuse_fp8_dtype(g_dt, gk)
+                    if g_dt in ("U8", "I8") and not allow_reblock:
+                        raise ValueError(f"Packed dtype {g_dt} requires --allow-reblock")
                     g_skey, g_sc_arr, _ = get_mxfp4_scale(gk, gate_arr, g_dt)
                     if g_skey is not None:
                         handled_keys.add(g_skey)
@@ -684,6 +719,7 @@ def prune_model(
             dk = plan.fused_down[L]
             down_arr, dt = get_tensor(dk)
             handled_keys.add(dk)
+            _refuse_fp8_dtype(dt, dk)
             if dt in ("U8", "I8") and not allow_reblock:
                 raise ValueError(f"Packed dtype {dt} requires --allow-reblock")
             d_skey, d_sc_arr, d_sc_dt = get_mxfp4_scale(dk, down_arr, dt)
@@ -699,12 +735,18 @@ def prune_model(
             if uk is not None:
                 up_arr, u_dt = get_tensor(uk)
                 handled_keys.add(uk)
+                _refuse_fp8_dtype(u_dt, uk)
+                if u_dt in ("U8", "I8") and not allow_reblock:
+                    raise ValueError(f"Packed dtype {u_dt} requires --allow-reblock")
                 u_skey, u_sc_arr, _ = get_mxfp4_scale(uk, up_arr, u_dt)
                 if u_skey is not None:
                     handled_keys.add(u_skey)
             if gk is not None:
                 gate_arr, g_dt = get_tensor(gk)
                 handled_keys.add(gk)
+                _refuse_fp8_dtype(g_dt, gk)
+                if g_dt in ("U8", "I8") and not allow_reblock:
+                    raise ValueError(f"Packed dtype {g_dt} requires --allow-reblock")
                 g_skey, g_sc_arr, _ = get_mxfp4_scale(gk, gate_arr, g_dt)
                 if g_skey is not None:
                     handled_keys.add(g_skey)
@@ -985,10 +1027,17 @@ def prune_model(
         )
         copied_files: list[dict[str, Any]] = []
         source_root = Path(root)
+        source_root_res = source_root.resolve()
         for src_file in sorted(source_root.rglob("*")):
             if not src_file.is_file():
                 continue
             rel = src_file.relative_to(source_root)
+            if ".git" in rel.parts:
+                continue
+            resolved = src_file.resolve()
+            in_source = resolved == source_root_res or source_root_res in resolved.parents
+            if not in_source and not _is_hf_cache_blob(resolved, source_root_res):
+                continue
             rel_posix = rel.as_posix()
             name = rel.name
             if rel_posix in generated or name in (

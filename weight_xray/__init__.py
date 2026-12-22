@@ -5,7 +5,7 @@ and parity verifier for open-weight LLMs.
 Built by Aktor Lab (@AktorLab): Lasse (@lasse_ai) and Niklas Lenz (@niklaslenz_ai).
 """
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 from .formats import analyze_tensor, ceil_mult, summarize_records
 from .health import render_health_markdown, run_health_suite

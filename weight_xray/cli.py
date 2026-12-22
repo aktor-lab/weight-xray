@@ -26,7 +26,7 @@ from . import __version__
 from .dot_matrix import render_dot_matrix_png, render_dot_matrix_svg
 from .formats import NOT_MEASURABLE, fmt_pct
 from .health import render_health_markdown, run_health_suite
-from .hf_range import GatedRepoError, RepoNotFoundError, has_hf_token
+from .hf_range import BudgetExceededError, GatedRepoError, RepoNotFoundError, has_hf_token
 from .pruner import FORMAT_ALIGNMENT_SPECS, prune_model
 from .render import format_terminal_report, render_html, render_svg
 from .scanner import scan_target
@@ -413,6 +413,30 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             "savings": {},
             "per_layer": [],
             "honest_catches": [exc.hint],
+            "network_mb_downloaded": 0.0,
+            "elapsed_sec": 0.0,
+        }
+    except BudgetExceededError as exc:
+        status = "budget_exceeded"
+        error_msg = str(exc)
+        rep = {
+            "tool_version": __version__,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "target": str(args.target),
+            "status": "budget_exceeded",
+            "source": "hf_http_range",
+            "format": "budget_exceeded",
+            "arch_family": "unknown",
+            "kind": "budget_exceeded",
+            "mode": args.mode,
+            "coverage": "none",
+            "layers_total": 0,
+            "layers_scanned": 0,
+            "summary": {},
+            "unbiased": {},
+            "savings": {},
+            "per_layer": [],
+            "honest_catches": [str(exc)],
             "network_mb_downloaded": 0.0,
             "elapsed_sec": 0.0,
         }

@@ -281,10 +281,15 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
             if self._allowed_hostnames is None:
                 return True
             raw_host = (self.headers.get("Host") or "").strip()
+            if not raw_host or "@" in raw_host or "/" in raw_host or "\\" in raw_host:
+                return False
             try:
-                hostname = (urlsplit("//" + raw_host).hostname or "").lower()
+                parsed = urlsplit("//" + raw_host)
+                hostname = (parsed.hostname or "").lower()
             except ValueError:
-                hostname = ""
+                return False
+            if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+                return False
             return hostname in self._allowed_hostnames
 
         def _send_bytes(self, body: bytes, content_type: str, code: int = 200, filename: str | None = None) -> None:
