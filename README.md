@@ -8,28 +8,50 @@ Built by **Aktor Lab (`@AktorLab`)**: **Lasse (`@lasse_ai` / `Maxrio9`)** and **
 
 ---
 
-## 30-Second Quick Start (1-2 Tool Calls)
+## 1-Command Install (Beginner Friendly)
 
-CPU-only (`CUDA_VISIBLE_DEVICES=""`), zero full shard downloads, zero mandatory `torch`, `safetensors`, or `huggingface_hub` dependencies (only `numpy` + Python >= 3.10 stdlib). Supports **7 formats**: `BF16`, `F16`/`F32`, `FP8`, `MXFP4`/`NVFP4`, `GGUF` (single & split), `EXL3`, and `FITQ`.
+No GPU, no `torch`, no Hugging Face login needed for public models, and zero giant shard downloads (only `numpy` + Python 3.10+).
+
+**Fastest (zero install, macOS / Linux / Windows):**
+Open **Terminal** (macOS / Linux) or **PowerShell** (Windows) and paste:
 
 ```bash
-pip install -e .
+uvx --with pillow --from git+https://github.com/aktor-lab/weight-xray weight-xray audit mistralai/NemoChonk-Nano-95B-A7B-Preview --out ./audit-out --mode quick --max-gb 0.3
+```
 
-# 1. Check environment, optional PNG support, and HF auth status
-CUDA_VISIBLE_DEVICES="" weight-xray doctor
+*(No `uv` yet? Install `uv` in 1 line: macOS/Linux `curl -LsSf https://astral.sh/uv/install.sh | sh` | Windows PowerShell `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`.)*
 
-# 2. One-command forensic audit over HTTP Range (zero shards saved to disk)
-#    Emits summary.json, REPORT.md, report.html, dot_matrix.svg (+ dot_matrix.png with Pillow)
-CUDA_VISIBLE_DEVICES="" weight-xray audit <org/repo> --out ./audit-out --mode quick --max-gb 0.5
+**Or install permanently with `pip`:**
 
-# 3. Prune-before-quantize on a local BF16/F16/F32 checkpoint with format-alignment guards
+```bash
+pip install "weight-xray[viz] @ git+https://github.com/aktor-lab/weight-xray.git"
+```
+
+Then run your first check (streams `< 30 MB`, saves `REPORT.md`, `summary.json`, interactive `report.html`, and `dot_matrix.png` inside `./audit-out`):
+
+```bash
+weight-xray doctor
+weight-xray audit mistralai/NemoChonk-Nano-95B-A7B-Preview --out ./audit-out --mode quick --max-gb 0.3
+```
+
+**Windows Command Prompt tip:** Use `set CUDA_VISIBLE_DEVICES=` before running (or skip it; `weight-xray` never touches your GPU).
+**Using an AI coding agent?** Point your agent to [`SKILL.md`](SKILL.md). Even a small local model (`Qwen4-35B-A3B`) can check models in 1-2 tool calls.
+
+### More Commands (Local Pruning, Verification & Web UI)
+
+CPU-only, supports **7 formats**: `BF16`, `F16`/`F32`, `FP8`, `MXFP4`/`NVFP4`, `GGUF` (single & split), `EXL3`, and `FITQ`.
+
+```bash
+# Prune-before-quantize on a local BF16/F16/F32 checkpoint with format-alignment guards
 weight-xray prune ./model --out ./model-pruned --mode exact --layout ragged --target-format nvfp4 --align 16 --dry-run
 weight-xray prune ./model --out ./model-pruned --mode exact --layout ragged --target-format nvfp4 --align 16
 weight-xray verify ./model ./model-pruned --samples 32
 
-# 4. Launch the Polar Studio Light local Web UI (zero Node/npm)
+# Launch the Polar Studio Light local Web UI (zero Node/npm)
 weight-xray ui --port 8765
 ```
+
+*(For local development from a clone: `git clone https://github.com/aktor-lab/weight-xray && cd weight-xray && pip install -e .`.)*
 
 ---
 
