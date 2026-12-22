@@ -109,6 +109,7 @@ def _build_audit_summary(rep: dict[str, Any], status: str = "ok", error_msg: str
         "network_mb_downloaded": rep.get("network_mb_downloaded", 0.0),
         "elapsed_sec": rep.get("elapsed_sec", 0.0),
         "honest_catches": rep.get("honest_catches", []),
+        "sampling": rep.get("sampling"),
     }
 
 
@@ -146,6 +147,14 @@ def _render_audit_markdown(summary: dict[str, Any]) -> str:
             "",
         ]
     )
+    info = summary.get("sampling")
+    if info and not info["complete"]:
+        span = info["dead_pct_range_95"]
+        lines[-1:-1] = [
+            f"| Read Share (sample) | {info['read_share_pct']:.3g}% |",
+            "| Effective Dead, rough 95% range | "
+            + (f"{span[0]:.2f}-{span[1]:.2f}% |" if span else "unknown |"),
+        ]
     if summary.get("worst_layers"):
         lines.append("## Worst Sampled Layers")
         lines.append("")

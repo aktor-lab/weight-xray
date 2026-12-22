@@ -1310,3 +1310,65 @@ def test_silent_ipv6_route_falls_back_to_ipv4(monkeypatch):
     attempts.clear()
     net._connect(("example.invalid", 443), timeout=60)
     assert [family for family, _ in attempts] == [socket.AF_INET]
+
+
+def test_sampled_scan_states_read_share_and_uncertainty():
+    from weight_xray.sampling import describe_sampling, sampling_note
+
+    def layer(dead, sampled, total, experts=None):
+        return {
+            "effective_dead_neuron_pct": dead,
+            "sampled_experts": sampled,
+            "total_experts": total,
+            "neurons": 100 * sampled,
+            "expert_dead_pcts": experts or [dead] * sampled,
+        }
+
+    # 4 of 36 layers, one of 512 experts each: range from the spread between layers.
+    quick = describe_sampling([layer(v, 1, 512) for v in (0.0, 10.0, 20.0, 70.0)], 36, 25.0)
+    assert quick["complete"] is False
+    assert quick["read_share_pct"] == round(100 * 4 / (36 * 512), 4)
+    low, high = quick["dead_pct_range_95"]
+    assert 0.0 <= low < 25.0 < high <= 100.0
+    assert "rough 95% range" in sampling_note(quick, 25.0)
+
+    # No spread in the sample must not turn into a certain "0.00-0.00".
+    flat = describe_sampling([layer(0.0, 1, 512) for _ in range(4)], 36, 0.0)
+    assert flat["dead_pct_range_95"] is None
+    assert "unread part is unknown" in sampling_note(flat, 0.0)
+
+    # All layers read, some experts each: only the spread inside layers counts.
+    deep = describe_sampling([layer(v, 4, 512, [v - 1, v, v, v + 1]) for v in (0.0 + 1, 60.0)], 2, 30.5)
+    assert deep["range_method"].startswith("spread between read experts")
+    low, high = deep["dead_pct_range_95"]
+    assert high - low < 2.0
+
+    full = describe_sampling([layer(5.0, 8, 8), layer(7.0, 8, 8)], 2, 6.0)
+    assert full["complete"] is True and full["dead_pct_range_95"] is None
+
+
+def test_quick_scan_report_carries_the_sample_note(tmp_path: Path):
+    from weight_xray.cli import _build_audit_summary, _render_audit_markdown
+
+    src = tmp_path / "moe"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps({"model_type": "mixtral", "hidden_size": 8}), encoding="utf-8")
+    tensors = {}
+    for layer in range(20):
+        mat = np.full((8, 16), 0x3F80, dtype=np.uint16)
+        mat[:, : layer % 4] = 0
+        for expert in range(6):
+            tensors[f"model.layers.{layer}.block_sparse_moe.experts.{expert}.w2.weight"] = (mat, "BF16")
+    write_safetensors_file(src / "model.safetensors", tensors)
+
+    rep = scan_target(src, mode="quick")
+    assert rep["sampling"]["complete"] is False
+    assert rep["sampling"]["layers_total"] == 20
+    assert rep["honest_catches"][0].startswith("Sample, not a full count:")
+    markdown = _render_audit_markdown(_build_audit_summary(rep))
+    assert "| Read Share (sample) |" in markdown
+    assert "rough 95% range" in markdown
+
+    exact = scan_target(src, mode="exhaustive")
+    assert exact["sampling"]["complete"] is True
+    assert not any("Sample, not a full count" in c for c in exact["honest_catches"])

@@ -42,6 +42,8 @@ weight-xray audit mistralai/NemoChonk-Nano-95B-A7B-Preview --out ./audit-out --m
 
 CPU-only, supports **7 formats**: `BF16`, `F16`/`F32`, `FP8`, `MXFP4`/`NVFP4`, `GGUF` (single & split), `EXL3`, and `FITQ`.
 
+For `EXL3` and `FITQ`, dead neurons are **not measurable** from the quantized weights and are reported as such, never as 0%. Sampled scans state how much was read and, where possible, a rough 95% range.
+
 > **GGUF note:** GGUF dead-neuron percentages are column estimates from evenly distributed sampled complete rows (never quant-block counts). Zero quant blocks are reported separately as `zero_quant_blocks` / `zero_quant_block_pct` and are not counted as dead neurons.
 
 ```bash

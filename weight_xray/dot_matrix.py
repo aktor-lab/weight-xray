@@ -101,6 +101,13 @@ def _build_grid_cells(report: dict[str, Any], max_cols: int = 24, max_rows: int 
     return grid, labels, metric_kind
 
 
+def _sample_suffix(info: dict[str, Any] | None) -> str:
+    """' | read x%' for sampled scans, empty for full counts and old reports."""
+    if not info or info.get("complete"):
+        return ""
+    return f" | read {info['read_share_pct']:.3g}%"
+
+
 def render_dot_matrix_svg(report: dict[str, Any], title: str | None = None) -> str:
     """Render a 1280x680 Polar Studio Light 2D volumetric dot-matrix SVG."""
     w, h = 1280, 680
@@ -191,7 +198,7 @@ def render_dot_matrix_svg(report: dict[str, Any], title: str | None = None) -> s
                     f'<circle cx="{cx - base_r * 0.25:.1f}" cy="{cy - base_r * 0.25:.1f}" r="{max(1.0, base_r * 0.2):.1f}" fill="#4A4D55"/>'
                 )
 
-    sub_line = f"format={fmt} | arch={arch} | status={status} | metric={metric_kind}"
+    sub_line = f"format={fmt} | arch={arch} | status={status} | metric={metric_kind}{_sample_suffix(report.get('sampling'))}"
     near_txt = f"{float(near_pct):.2f}%" if near_pct is not None else "n/a"
     net_mb = f"{float(report.get('network_mb_downloaded', 0.0)):.2f} MB"
     layers_txt = f"{report.get('layers_scanned', 0)}/{report.get('layers_total', 0)}"
@@ -307,7 +314,12 @@ def render_dot_matrix_png(report: dict[str, Any], out_path: str | Path, title: s
     draw.rounded_rectangle([1032, 50, 1216, 74], radius=12, fill=(10, 10, 12))
     draw.text((1062, 56), "POLAR STUDIO LIGHT", fill=(255, 255, 255), font=f_sm)
     draw.text((64, 86), target[:64], fill=(10, 10, 12), font=f_title)
-    draw.text((64, 122), f"format={fmt} | arch={arch} | status={status}", fill=(74, 77, 85), font=f_sub)
+    draw.text(
+        (64, 122),
+        f"format={fmt} | arch={arch} | status={status}{_sample_suffix(report.get('sampling'))}",
+        fill=(74, 77, 85),
+        font=f_sub,
+    )
     draw.line([(64, 156), (1216, 156)], fill=(209, 211, 217), width=1)
 
     # Crisp lattice header and proportional dot legend
@@ -439,7 +451,7 @@ def render_timeline_dot_matrix_svg(entries: list[dict[str, Any]], title: str = "
             stat_txt = status.upper()
             stat_col = "#7A7E88"
         else:
-            stat_txt = f"dead {eff:.2f}% | nz {near:.2f}%"
+            stat_txt = f"dead {eff:.2f}% | nz {near:.2f}%{_sample_suffix(e.get('sampling'))}"
             stat_col = "#FF4D00" if val > 0.5 else "#4A4D55"
         rows_svg.append(
             f'<text x="{grid_x + grid_w + 24}" y="{cy + 4:.1f}" font-family="ui-monospace, monospace" font-size="11" fill="{stat_col}">{html_mod.escape(stat_txt)}</text>'
@@ -537,7 +549,7 @@ def render_timeline_dot_matrix_png(
             stat_txt = status.upper()
             stat_col = (122, 126, 136)
         else:
-            stat_txt = f"dead {eff:.2f}% | nz {near:.2f}%"
+            stat_txt = f"dead {eff:.2f}% | nz {near:.2f}%{_sample_suffix(e.get('sampling'))}"
             stat_col = (255, 77, 0) if val > 0.5 else (74, 77, 85)
         draw.text((grid_x + grid_w + 24, cy - 6), stat_txt, fill=stat_col, font=f_sm)
 

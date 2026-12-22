@@ -22,6 +22,7 @@ import numpy as np
 
 from . import __version__
 from .arch import ModelPlan, detect_model_plan, find_scale_key
+from .sampling import describe_sampling, sampling_note
 from .formats import (
     analyze_tensor,
     analyze_trellis_tensor,
@@ -454,7 +455,36 @@ def _scan_gguf_with_sampling(
     unbiased = compute_layer_weighted_summary(per_layer)
     savings = compute_savings_breakdown(layer_alive_widths, layers_total=n_layers)
 
+    row_sliced_gguf = sum(
+        1
+        for p in per_layer
+        if p["sampled_rows"] < p["rows_per_expert"] * p["sampled_experts"]
+    )
+    all_bytes = sum(int(t["est_bytes"]) for _, t in down_tensors)
+    read_share = 100.0 * tot_bytes_sampled / all_bytes if all_bytes else 0.0
+    sampling = {
+        "complete": bool(
+            all_bytes
+            and tot_bytes_sampled >= all_bytes
+            and row_sliced_gguf == 0
+            and len(per_layer) >= n_layers
+        ),
+        "layers_read": len(per_layer),
+        "layers_total": n_layers,
+        "read_share_pct": round(read_share, 4),
+        "partly_read_matrices": row_sliced_gguf,
+        "dead_pct_range_95": None,
+        "range_method": None,
+    }
+
     catches: list[str] = [merged["note"]]
+    if not sampling["complete"]:
+        catches.insert(
+            0,
+            f"Sample, not a full count: {read_share:.3g}% of down_proj bytes read "
+            "(evenly distributed complete rows across sampled layers). "
+            "No uncertainty range can be derived from this; the unread part is unknown.",
+        )
     if per_layer:
         catches.append(
             "GGUF dead-neuron percentages are column estimates from evenly distributed sampled "
@@ -499,14 +529,11 @@ def _scan_gguf_with_sampling(
         "layers_total": n_layers,
         "layers_scanned": len(per_layer),
         "escalated_layers": [],
-        "row_sliced_tensors": sum(
-            1
-            for p in per_layer
-            if p["sampled_rows"] < p["rows_per_expert"] * p["sampled_experts"]
-        ),
+        "row_sliced_tensors": row_sliced_gguf,
         "partial_row_sampling": bool(row_sampled_any),
         "rms_thresh": rms_thresh,
         "dead_neurons_measurable": True,
+        "sampling": sampling,
         "network_bytes_downloaded": net_bytes,
         "network_mb_downloaded": round(net_bytes / 1e6, 2),
         "elapsed_sec": round(time.time() - t0, 3),
@@ -1267,9 +1294,15 @@ def scan_target(
     coverage = "exhaustive" if is_exhaustive else "sampled"
 
     row_sliced_total = sum(1 for r in all_recs if r.get("row_sliced"))
+    headline_dead = unbiased["effective_dead_neuron_pct"]
+    sampling = describe_sampling(
+        per_layer, len(all_layers), headline_dead, partly_read=row_sliced_total
+    )
     catches = _build_honest_catches(
         plan, summary, unbiased, savings, paired_checks, mode, row_sliced_tensors=row_sliced_total
     )
+    if not sampling["complete"]:
+        catches.insert(0, sampling_note(sampling, headline_dead))
     net_bytes = client.tracker.get() if client else 0
 
     _emit(progress_cb, stage="done", message="Scan complete", pct=100, bytes_downloaded=net_bytes)
@@ -1296,6 +1329,7 @@ def scan_target(
         "escalated_layers": escalated_layers,
         "rms_thresh": rms_thresh,
         "dead_neurons_measurable": dead_measurable,
+        "sampling": sampling,
         "network_bytes_downloaded": net_bytes,
         "network_mb_downloaded": round(net_bytes / 1e6, 2),
         "elapsed_sec": round(time.time() - t0, 3),
