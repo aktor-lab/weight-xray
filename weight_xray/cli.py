@@ -704,6 +704,19 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         p.write_text(render_dot_matrix_svg(rep), encoding="utf-8")
         print(f"Wrote DOT:  {p}")
 
+    gate_req = (
+        fail_on_dead is not None
+        or fail_on_near_zero is not None
+        or strict_measurable
+    )
+    if int(rep.get("layers_scanned", 0) or 0) == 0:
+        msg = "No layers were scanned within the byte budget or tensor layout (layers_scanned=0)."
+        if gate_req:
+            print(f"gate: ERROR ({msg})")
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return EXIT_ERROR
+
     u = rep.get("unbiased") or {}
     exact_d = _round_or_none(u.get("dead_neuron_pct"))
     eff_d = _round_or_none(u.get("effective_dead_neuron_pct"))

@@ -1322,9 +1322,8 @@ def _open_handle(
             revision=revision,
             cap_bytes=cap_bytes,
             workers=workers,
+            tracker=shared_tracker,
         )
-        if shared_tracker is not None:
-            client.tracker = shared_tracker
         files_with_sizes = client.list_repo_files_with_sizes(recursive=False)
         file_names = [p for p, _ in files_with_sizes]
         size_map = {p: sz for p, sz in files_with_sizes}

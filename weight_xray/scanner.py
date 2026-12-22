@@ -248,6 +248,7 @@ def _scan_gguf_with_sampling(
     tot_near_blocks = 0
     tot_bytes_sampled = 0
     row_sampled_any = False
+    hit_budget = False
 
     for i_c, (L, t) in enumerate(chosen):
         tname = t["type"]
@@ -314,11 +315,13 @@ def _scan_gguf_with_sampling(
             for r0, rlen in spans:
                 read_len = rlen * row_bytes
                 if net_bytes_fn is not None and net_bytes_fn() + read_len > cap_bytes:
+                    hit_budget = True
                     break
                 off = tensor_off + (E * rows + r0) * row_bytes
                 try:
                     raw = fetch_range(shard, off, read_len)
                 except BudgetExceededError:
+                    hit_budget = True
                     break
                 if len(raw) < read_len:
                     break
@@ -458,6 +461,9 @@ def _scan_gguf_with_sampling(
             message=f"GGUF L{L:02d} ({tname}): {dead_pct:.2f}% dead neuron columns",
             pct=15 + int(75 * (i_c + 1) / max(1, len(chosen))),
         )
+
+    if not per_layer and hit_budget:
+        raise BudgetExceededError(cap_bytes)
 
     pooled_dead_pct = (100.0 * tot_dead / tot_neurons) if tot_neurons else 0.0
     pooled_near_pct = (100.0 * tot_near_cols / tot_neurons) if tot_neurons else 0.0
@@ -725,9 +731,8 @@ def scan_target(
             revision=revision,
             cap_bytes=cap_bytes,
             workers=workers,
+            tracker=shared_tracker,
         )
-        if shared_tracker is not None:
-            client.tracker = shared_tracker
         try:
             wm, cfg = client.fetch_index()
         except FileNotFoundError:
@@ -1312,7 +1317,7 @@ def scan_target(
             entry["scale_stats"] = ls["scale_stats"]
         per_layer.append(entry)
 
-    if not per_layer and hit_budget and shared_tracker is not None:
+    if not per_layer and hit_budget:
         raise BudgetExceededError(cap_bytes)
 
     summary = summarize_records(all_recs)

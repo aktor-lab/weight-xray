@@ -126,10 +126,12 @@ jobs:
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          BASE_MODEL: ${{ inputs.base_model }}
+          CANDIDATE_MODEL: ${{ inputs.candidate_model }}
         run: |
-          uvx weight-xray health "${{ inputs.candidate_model }}" \
+          uvx weight-xray health "$CANDIDATE_MODEL" \
             --out ./health-out --mode quick --max-gb 0.5 --fail-on fail --quiet
-          uvx weight-xray diff "${{ inputs.base_model }}" "${{ inputs.candidate_model }}" \
+          uvx weight-xray diff "$BASE_MODEL" "$CANDIDATE_MODEL" \
             --out ./diff-out --mode quick --max-gb 0.5 --fail-on regression --max-dead-delta 0.5
       - uses: actions/upload-artifact@v4
         if: always()
@@ -183,11 +185,11 @@ In a **3-year Mistral chronological audit** across 25 public repositories (2.12 
 
 ## Real Pruned `relu2` Receipt (`nvidia/Nemotron-H-8B-Reasoning-128K`)
 
-End-to-end CPU-only (`CUDA_VISIBLE_DEVICES=""`) streaming prune, parity verification, and forensic diff on the real 16.22 GB BF16 `nvidia/Nemotron-H-8B-Reasoning-128K` Mamba-hybrid checkpoint (24 `relu2` 2-projection MLP layers `up_proj` + `down_proj` out of 52 total layers, `intermediate_size = 21,504`, `516,096` total MLP neurons):
+End-to-end CPU-only (`CUDA_VISIBLE_DEVICES=""`) streaming prune, parity verification, and forensic diff on the real `nvidia/Nemotron-H-8B-Reasoning-128K` BF16 Mamba-hybrid checkpoint (`16.20 GB` decimal / `15.09 GiB` binary safetensors weight bytes across 4 shards; `16.22 GB` total repo including tokenizer/config files; 24 `relu2` 2-projection MLP layers `up_proj` + `down_proj` out of 52 total layers, `intermediate_size = 21,504`, `516,096` total MLP neurons):
 
 | Field | Measured Receipt |
 |---|---|
-| Source checkpoint | `nvidia/Nemotron-H-8B-Reasoning-128K` (BF16, 4 shards, `15.0890 GiB` / `16,201,705,472 B`) |
+| Source checkpoint | `nvidia/Nemotron-H-8B-Reasoning-128K` (BF16, 4 shards, `16.20 GB` / `15.0890 GiB` weight bytes, `16,201,705,472 B`) |
 | HTTP Range pre-scan (`--mode deep --max-gb 0.5`) | `528.54 MB` streamed in `14.2s` (`3/24` layers within cap: `L01 4.72%`, `L03 23.44%`, `L05 10.14%` near-zero) |
 | Prune mode & alignment | `--mode near-zero --rms-thresh 1e-4 --align 128` (paired `up_proj` & `down_proj` check) |
 | Pruned neurons (24 layers) | `9,806` raw paired near-zero (`1.90%`, peak `L03`: `5,040 / 21,504 = 23.44%`); `9,472` (`1.84%`) removed after 128-alignment (`334` zero-pad columns) |

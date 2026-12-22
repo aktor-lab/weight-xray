@@ -1151,8 +1151,8 @@ def test_remote_quick_row_slice_preserves_axis_and_pairs(monkeypatch):
     }
 
     class _FakeClient:
-        def __init__(self, repo_id: str, revision: str = "main", cap_bytes: int = 0, workers: int = 8):
-            self.tracker = ByteTracker(cap_bytes)
+        def __init__(self, repo_id: str, revision: str = "main", cap_bytes: int = 0, workers: int = 8, tracker=None):
+            self.tracker = tracker if tracker is not None else ByteTracker(cap_bytes)
             self.workers = workers
 
         def fetch_index(self):
@@ -1590,9 +1590,9 @@ def test_trellis_sibling_fetches_respect_byte_tracker(monkeypatch):
     fetched: list[str] = []
 
     class _FakeTrellisClient:
-        def __init__(self, repo_id: str, revision: str = "main", cap_bytes: int = 0, workers: int = 8):
+        def __init__(self, repo_id: str, revision: str = "main", cap_bytes: int = 0, workers: int = 8, tracker=None):
             # Strict 200-byte cap: fits .trellis alone (128 B), NOT .trellis + siblings (512 B)
-            self.tracker = ByteTracker(200)
+            self.tracker = tracker if tracker is not None else ByteTracker(200)
             self.workers = workers
 
         def fetch_index(self):
@@ -1610,8 +1610,6 @@ def test_trellis_sibling_fetches_respect_byte_tracker(monkeypatch):
             return data
 
     monkeypatch.setattr(scanner_mod, "HFRangeClient", _FakeTrellisClient)
-    rep = scanner_mod.scan_target("fake-org/exl3-tight", mode="quick", max_gb=0.001)
-    assert rep["kind"] == "trellis"
-    assert rep["layers_scanned"] == 0
+    with pytest.raises(BudgetExceededError):
+        scanner_mod.scan_target("fake-org/exl3-tight", mode="quick", max_gb=0.001)
     assert fetched == []
-    assert rep["network_bytes_downloaded"] == 0

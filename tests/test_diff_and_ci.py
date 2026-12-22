@@ -477,3 +477,233 @@ def test_diff_quiet_terminal_only_and_warn_to_fail_regression(tmp_path: Path, mo
     assert rc4 == 1
     assert "gate: ERROR" in capsys.readouterr().out
 
+
+def test_p1_1_budget_starved_gguf_and_zero_layer_scan_diff_exit_1(tmp_path: Path, monkeypatch, capsys):
+    import weight_xray.cli as cli_mod
+    import weight_xray.diff as diff_mod
+    from weight_xray.scanner import _scan_gguf_with_sampling
+
+    # 1. _scan_gguf_with_sampling raises BudgetExceededError when budget starves all layers
+    merged_gguf = {
+        "path": "fake.gguf",
+        "gguf_version": 3,
+        "model_name": "fake-gguf",
+        "architecture": "llama",
+        "tensor_count": 1,
+        "kv_count": 0,
+        "type_counts": {"Q8_0": 1},
+        "quantized_types": ["Q8_0"],
+        "total_est_tensor_bytes": 64 * 34,
+        "tensors_sample": [],
+        "note": "fake",
+        "tensors": [
+            {
+                "name": "blk.0.ffn_down.weight",
+                "type": "Q8_0",
+                "shape": [64, 16],
+                "est_bytes": 16 * 68,
+                "abs_offset": 0,
+                "shard": "fake.gguf",
+            }
+        ],
+    }
+    with pytest.raises(BudgetExceededError):
+        _scan_gguf_with_sampling(
+            merged_gguf,
+            fetch_range=lambda sh, off, ln: b"\x00" * ln,
+            target_str="org/fake-gguf",
+            source="hf_http_range",
+            mode="quick",
+            t0=0.0,
+            net_bytes_fn=lambda: 999,
+            cap_bytes=1000,
+        )
+
+    # Also raises when fetch_range raises BudgetExceededError
+    def _boom_fetch(sh, off, ln):
+        raise BudgetExceededError(cap_bytes=1000, requested=ln)
+
+    with pytest.raises(BudgetExceededError):
+        _scan_gguf_with_sampling(
+            merged_gguf,
+            fetch_range=_boom_fetch,
+            target_str="org/fake-gguf",
+            source="hf_http_range",
+            mode="quick",
+            t0=0.0,
+            net_bytes_fn=lambda: 0,
+            cap_bytes=1000,
+        )
+
+    # 2. Budget-starved GGUF diff returns budget_exceeded and exits 1 (never 0)
+    def _fake_scan_gguf_starved(**kwargs):
+        if kwargs["target"] == "org/base":
+            return {
+                "target": "org/base",
+                "source": "hf_http_range",
+                "format": "bf16",
+                "arch_family": "llama",
+                "kind": "dense",
+                "layers_total": 2,
+                "layers_scanned": 2,
+                "dead_neurons_measurable": True,
+                "network_bytes_downloaded": 500,
+                "unbiased": {"dead_neuron_pct": 0.0, "effective_dead_neuron_pct": 0.0, "near_zero_rms_pct": 0.0},
+                "summary": {"zero_elem_pct": 0.0},
+                "per_layer": [],
+            }
+        return _scan_gguf_with_sampling(
+            merged_gguf,
+            fetch_range=_boom_fetch,
+            target_str="org/cand-gguf",
+            source="hf_http_range",
+            mode="quick",
+            t0=0.0,
+            net_bytes_fn=lambda: 500,
+            cap_bytes=1000,
+        )
+
+    monkeypatch.setattr(diff_mod, "scan_target", _fake_scan_gguf_starved)
+    out_gguf = tmp_path / "diff_gguf_budget"
+    rc_gguf = cli_main(
+        ["diff", "org/base", "org/cand-gguf", "--out", str(out_gguf), "--max-gb", "0.001", "--fail-on", "regression"]
+    )
+    assert rc_gguf == 1
+    out_txt = capsys.readouterr().out
+    assert "BUDGET_EXCEEDED" in out_txt
+    assert "gate: ERROR" in out_txt
+    assert json.loads((out_gguf / "diff_summary.json").read_text(encoding="utf-8"))["status"] == "budget_exceeded"
+
+    # 3. Zero-layer scan with policy gate -> gate: ERROR and exit 1 (never exit 0)
+    zero_scan_rep = {
+        "target": "org/empty",
+        "source": "hf_http_range",
+        "format": "bf16",
+        "arch_family": "llama",
+        "kind": "dense",
+        "mode": "quick",
+        "coverage": "sampled",
+        "layers_total": 4,
+        "layers_scanned": 0,
+        "dead_neurons_measurable": True,
+        "network_bytes_downloaded": 0,
+        "network_mb_downloaded": 0.0,
+        "elapsed_sec": 0.01,
+        "unbiased": {"dead_neuron_pct": 0.0, "effective_dead_neuron_pct": 0.0, "near_zero_rms_pct": None},
+        "summary": {"zero_elem_pct": 0.0, "pos_zero_elems": 0, "neg_zero_elems": 0, "neurons": 0, "dead_neurons": 0},
+        "per_layer": [],
+        "honest_catches": [],
+    }
+    monkeypatch.setattr(cli_mod, "scan_target", lambda **kw: dict(zero_scan_rep))
+    rc_scan_gated = cli_main(["scan", "org/empty", "--fail-on-dead", "0.0", "--strict-measurable"])
+    assert rc_scan_gated == 1
+    scan_out = capsys.readouterr().out
+    assert "gate: ERROR" in scan_out
+    assert "gate: PASS" not in scan_out
+
+    rc_scan_plain = cli_main(["scan", "org/empty"])
+    assert rc_scan_plain == 1
+    assert "layers_scanned=0" in capsys.readouterr().err
+
+    # 4. Zero-layer diff -> status no_layers_scanned, gate: ERROR, exit 1
+    monkeypatch.setattr(diff_mod, "scan_target", lambda **kw: dict(zero_scan_rep, target=kw["target"]))
+    out_zero = tmp_path / "diff_zero"
+    rc_diff_zero = cli_main(["diff", "org/base", "org/empty", "--out", str(out_zero), "--fail-on", "regression"])
+    assert rc_diff_zero == 1
+    dz_out = capsys.readouterr().out
+    assert "NO_LAYERS_SCANNED" in dz_out
+    assert "gate: ERROR" in dz_out
+    assert json.loads((out_zero / "diff_summary.json").read_text(encoding="utf-8"))["status"] == "no_layers_scanned"
+
+
+def test_p1_2_diff_asymmetric_and_partial_layer_coverage_warnings(tmp_path: Path, monkeypatch, capsys):
+    import weight_xray.diff as diff_mod
+
+    def _make_scan(target: str, scanned_layers: list[int], total_layers: int):
+        return {
+            "target": target,
+            "source": "hf_http_range",
+            "format": "bf16",
+            "weight_dtype": "BF16",
+            "arch_family": "llama",
+            "kind": "dense",
+            "layers_total": total_layers,
+            "layers_scanned": len(scanned_layers),
+            "dead_neurons_measurable": True,
+            "network_bytes_downloaded": 1024,
+            "sampling": {"complete": False, "layers_read": len(scanned_layers), "layers_total": total_layers},
+            "unbiased": {"dead_neuron_pct": 0.0, "effective_dead_neuron_pct": 0.0, "near_zero_rms_pct": 0.0},
+            "summary": {"zero_elem_pct": 0.0},
+            "per_layer": [
+                {
+                    "layer": lid,
+                    "dead_neuron_pct": 0.0,
+                    "effective_dead_neuron_pct": 0.0,
+                    "near_zero": {"rms_lt_thresh_pct": 0.0},
+                    "zero_elem_pct": 0.0,
+                }
+                for lid in scanned_layers
+            ],
+        }
+
+    def _fake_scan(**kwargs):
+        if kwargs["target"] == "org/base":
+            return _make_scan("org/base", [0, 1, 2, 3], total_layers=6)
+        return _make_scan("org/cand", [0, 1], total_layers=6)
+
+    monkeypatch.setattr(diff_mod, "scan_target", _fake_scan)
+    monkeypatch.setattr(
+        diff_mod,
+        "compute_header_vram_fit",
+        lambda **kw: {"status": "PASS", "metrics": {"weight_bytes": 1024 ** 3, "weight_gib": 1.0, "kv_estimated": False}},
+    )
+
+    out_dir = tmp_path / "diff_partial"
+    rc = cli_main(["diff", "org/base", "org/cand", "--out", str(out_dir), "--skip-health"])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "layers:  base 4/6 | candidate 2/6 | compared 2" in stdout
+    assert "Asymmetric layer coverage" in stdout
+    assert "Partial layer sampling" in stdout
+    assert "\u2014" not in stdout and "\u2013" not in stdout
+
+    summary = json.loads((out_dir / "diff_summary.json").read_text(encoding="utf-8"))
+    md = (out_dir / "DIFF_REPORT.md").read_text(encoding="utf-8")
+    assert summary["layers"]["compared"] == 2
+    assert any("Asymmetric layer coverage" in c for c in summary["honest_catches"])
+    assert any("Partial layer sampling" in c for c in summary["honest_catches"])
+    assert "base `4/6` layers | candidate `2/6` layers | `2` overlapping layers compared" in md
+    assert "Asymmetric layer coverage" in md
+    assert "Partial layer sampling" in md
+    assert "\u2014" not in md and "\u2013" not in md
+
+
+def test_p2_2_evaluate_diff_regression_rejects_invalid_threshold():
+    dummy = {
+        "health": {"ran": False, "regressions": []},
+        "metrics": {
+            "exact_dead_pct": {"delta": 1.0},
+            "effective_dead_pct": {"delta": 1.0},
+            "near_zero_pct": {"delta": 0.0},
+        },
+    }
+    for bad in (float("nan"), float("inf"), float("-inf"), -1.0, -0.001):
+        with pytest.raises(ValueError, match="non-negative finite"):
+            evaluate_diff_regression(dummy, max_dead_delta=bad)
+    # Valid non-negative finite threshold still works
+    ok, reasons = evaluate_diff_regression(dummy, max_dead_delta=1.0)
+    assert ok is True and reasons == []
+    fail, reasons2 = evaluate_diff_regression(dummy, max_dead_delta=0.5)
+    assert fail is False and len(reasons2) == 2
+
+
+def test_p2_1_readme_ci_example_uses_env_bindings():
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    assert "BASE_MODEL: ${{ inputs.base_model }}" in readme
+    assert "CANDIDATE_MODEL: ${{ inputs.candidate_model }}" in readme
+    assert 'uvx weight-xray health "$CANDIDATE_MODEL"' in readme
+    assert 'uvx weight-xray diff "$BASE_MODEL" "$CANDIDATE_MODEL"' in readme
+    assert 'uvx weight-xray health "${{ inputs.' not in readme
+    assert 'uvx weight-xray diff "${{ inputs.' not in readme
+
+

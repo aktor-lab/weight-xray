@@ -433,6 +433,20 @@ def diff_targets(
         )
         base_bytes += max(tracker.get() - t_mark, int(base_scan.get("network_bytes_downloaded", 0) or 0))
         _check_shared_budget()
+        if int(base_scan.get("layers_scanned", 0) or 0) == 0:
+            return _unavailable_diff_report(
+                base_str,
+                cand_str,
+                mode,
+                skip_health,
+                max_gb,
+                cap_bytes,
+                "no_layers_scanned",
+                f"No layers were scanned for base '{base_str}' (layers_scanned=0).",
+                base_bytes,
+                cand_bytes,
+                t0,
+            )
 
         t_mark = tracker.get()
         cand_scan = scan_target(
@@ -447,6 +461,20 @@ def diff_targets(
         )
         cand_bytes += max(tracker.get() - t_mark, int(cand_scan.get("network_bytes_downloaded", 0) or 0))
         _check_shared_budget()
+        if int(cand_scan.get("layers_scanned", 0) or 0) == 0:
+            return _unavailable_diff_report(
+                base_str,
+                cand_str,
+                mode,
+                skip_health,
+                max_gb,
+                cap_bytes,
+                "no_layers_scanned",
+                f"No layers were scanned for candidate '{cand_str}' (layers_scanned=0).",
+                base_bytes,
+                cand_bytes,
+                t0,
+            )
 
         # 2. 7-scan health suite OR header-only VRAM fit
         base_health: dict[str, Any] | None = None
@@ -573,7 +601,28 @@ def diff_targets(
         )
     if health_diff["regressions"]:
         catches.append(f"Health regressions detected: {', '.join(health_diff['regressions'])}.")
-    if layers_diff["compared"] == 0 and (b_info["layers_scanned"] > 0 or c_info["layers_scanned"] > 0):
+    b_scan_n, b_tot_n = b_info["layers_scanned"], b_info["layers_total"]
+    c_scan_n, c_tot_n = c_info["layers_scanned"], c_info["layers_total"]
+    compared_n = layers_diff["compared"]
+    b_partial = (b_tot_n > 0 and b_scan_n < b_tot_n) or (
+        (base_scan.get("sampling") or {}).get("complete") is False
+    )
+    c_partial = (c_tot_n > 0 and c_scan_n < c_tot_n) or (
+        (cand_scan.get("sampling") or {}).get("complete") is False
+    )
+    if b_scan_n != c_scan_n:
+        catches.append(
+            f"Asymmetric layer coverage: base scanned {b_scan_n}/{b_tot_n} layers while "
+            f"candidate scanned {c_scan_n}/{c_tot_n} layers ({compared_n} overlapping layers compared). "
+            "Aggregate deltas compare mismatched layer subsets; increase --max-gb or use --mode deep."
+        )
+    if b_partial or c_partial:
+        catches.append(
+            f"Partial layer sampling: base scanned {b_scan_n}/{b_tot_n} layers, "
+            f"candidate scanned {c_scan_n}/{c_tot_n} layers ({compared_n} overlapping layers compared). "
+            "Deltas reflect sampled subsets rather than full checkpoints."
+        )
+    if compared_n == 0 and (b_scan_n > 0 or c_scan_n > 0):
         catches.append("No overlapping sampled layer indices between base and candidate; layer-level diff is empty.")
 
     total_bytes = int(base_bytes) + int(cand_bytes)
@@ -634,6 +683,17 @@ def evaluate_diff_regression(
     Evaluate --fail-on regression against a completed diff report.
     Returns (passed, reasons).
     """
+    try:
+        threshold = float(max_dead_delta)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"max_dead_delta must be a non-negative finite number, got {max_dead_delta!r}"
+        ) from exc
+    if not math.isfinite(threshold) or threshold < 0.0:
+        raise ValueError(
+            f"max_dead_delta must be a non-negative finite number, got {max_dead_delta!r}"
+        )
+
     reasons: list[str] = []
     health = diff_rep.get("health") or {}
     if health.get("ran"):
@@ -647,8 +707,8 @@ def evaluate_diff_regression(
         ("near_zero_pct", "near-zero"),
     ):
         delta = (metrics.get(key) or {}).get("delta")
-        if delta is not None and float(delta) > float(max_dead_delta):
-            reasons.append(f"{label} delta {float(delta):+.4f} pp > {float(max_dead_delta):.4f} pp")
+        if delta is not None and float(delta) > threshold:
+            reasons.append(f"{label} delta {float(delta):+.4f} pp > {threshold:.4f} pp")
 
     return (len(reasons) == 0), reasons
 
@@ -658,6 +718,7 @@ def render_diff_markdown(diff_rep: dict[str, Any]) -> str:
     b = diff_rep.get("base") or {}
     c = diff_rep.get("candidate") or {}
     net = diff_rep.get("network") or {}
+    layers_meta = diff_rep.get("layers") or {}
     status = str(diff_rep.get("status", "ok"))
 
     lines = [
@@ -667,6 +728,9 @@ def render_diff_markdown(diff_rep: dict[str, Any]) -> str:
         f"- **Status:** `{status}` | **Mode:** `{diff_rep.get('mode')}` | **Health Suite:** `{'skipped' if diff_rep.get('skip_health') else 'enabled'}`",
         f"- **Base:** `{_escape_md_text(b.get('target'))}` (`{_escape_md_text(b.get('format'))}`, `{_escape_md_text(b.get('arch_family'))}`)",
         f"- **Candidate:** `{_escape_md_text(c.get('target'))}` (`{_escape_md_text(c.get('format'))}`, `{_escape_md_text(c.get('arch_family'))}`)",
+        f"- **Layer Coverage:** base `{int(b.get('layers_scanned', 0) or 0)}/{int(b.get('layers_total', 0) or 0)}` layers | "
+        f"candidate `{int(c.get('layers_scanned', 0) or 0)}/{int(c.get('layers_total', 0) or 0)}` layers | "
+        f"`{int(layers_meta.get('compared', 0) or 0)}` overlapping layers compared",
         f"- **HTTP Range Streamed:** {float(net.get('total_mb', 0.0)):.2f} MB total "
         f"(base {float(b.get('network_mb_downloaded', 0.0)):.2f} MB + candidate {float(c.get('network_mb_downloaded', 0.0)):.2f} MB; "
         f"cap {float(net.get('max_gb', 0.0)):.2f} GB) | **Elapsed:** {float(diff_rep.get('elapsed_sec', 0.0)):.2f}s",
@@ -820,6 +884,12 @@ def format_diff_terminal(diff_rep: dict[str, Any], out_dir: Path | None = None) 
         f"  models:  {b.get('format')} ({b.get('arch_family')}) -> {c.get('format')} ({c.get('arch_family')}) | "
         f"mode: {diff_rep.get('mode')} | net {float(net.get('total_mb', 0.0)):.2f} MB in {elapsed:.2f}s"
     )
+    layers = diff_rep.get("layers") or {}
+    lines.append(
+        f"  layers:  base {int(b.get('layers_scanned', 0) or 0)}/{int(b.get('layers_total', 0) or 0)} | "
+        f"candidate {int(c.get('layers_scanned', 0) or 0)}/{int(c.get('layers_total', 0) or 0)} | "
+        f"compared {int(layers.get('compared', 0) or 0)}"
+    )
 
     m = diff_rep.get("metrics") or {}
     both_m = bool(m.get("dead_neurons_measurable"))
@@ -882,8 +952,8 @@ def format_diff_terminal(diff_rep: dict[str, Any], out_dir: Path | None = None) 
         lines.append(f"  better:  {imp_s}")
 
     catches = diff_rep.get("honest_catches") or []
-    if catches:
-        lines.append(f"  catch:   {catches[0]}")
+    for c_txt in catches:
+        lines.append(f"  catch:   {c_txt}")
     if out_dir is not None:
         lines.append(f"  saved:   {out_dir / 'DIFF_REPORT.md'}, {out_dir / 'diff_summary.json'}")
     return "\n".join(lines)
