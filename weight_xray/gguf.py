@@ -309,8 +309,9 @@ def parse_gguf_header_from_reader(
         "tensors_sample": tensors[:40],
         "tensors": tensors,
         "note": (
-            "GGUF block-level sampling inspects exact zeros, zero-scale blocks, and "
-            "dequantized reconstruction RMS for Q4_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS, MXFP4, BF16, F16, and F32."
+            "GGUF sampling inspects exact zeros, zero-scale quant blocks, dequantized reconstruction RMS, "
+            "and row-distributed sampled neuron columns for Q4_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS, MXFP4, BF16, F16, and F32. "
+            "Quant-block zero counts are reported separately and are not dead neurons."
         ),
     }
 

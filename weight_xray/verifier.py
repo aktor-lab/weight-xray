@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from .arch import detect_model_plan
+from .arch import detect_model_plan, find_scale_key
 from .formats import raw_to_f32
 from .safetensors_io import load_local_safetensors_index, read_tensor_raw, resolve_shard_path
 
@@ -113,6 +113,25 @@ def verify_pruned_model(
 
     def read_f32(root: Path, wm: dict[str, str], hdrs: dict[str, Any], key: str) -> np.ndarray:
         raw, dt, shape = read_tensor_raw(resolve_shard_path(root, wm[key]), key, header_cache=hdrs)
+        if dt in ("U8", "I8"):
+            scale_key = find_scale_key(wm, key)
+            if scale_key is None and f"{key}_scale" in wm:
+                scale_key = f"{key}_scale"
+            if scale_key is None:
+                raise ValueError(
+                    f"Packed tensor '{key}' ({dt}) has no sibling scale tensor; cannot verify parity."
+                )
+            sraw, sdt, sshape = read_tensor_raw(
+                resolve_shard_path(root, wm[scale_key]), scale_key, header_cache=hdrs
+            )
+            from .health import decode_tensor_to_f32
+
+            decoded = decode_tensor_to_f32(
+                raw, dt, shape, scale_raw=sraw, scale_dtype=sdt, scale_shape=sshape
+            )
+            if decoded is None:
+                raise ValueError(f"Could not decode packed tensor '{key}' ({dt}) for verification.")
+            return decoded
         return raw_to_f32(raw, dt, shape)
 
     rng = np.random.default_rng(seed)
@@ -240,6 +259,12 @@ def verify_pruned_model(
         "layout": "ragged" if is_ragged else "uniform",
         "samples_checked": len(targets),
         "passed": passed,
+        "verification_scope": "mlp_block_forward_synthetic_probes",
+        "full_model_logits_checked": False,
+        "notes": (
+            "Compares sampled MLP/MoE expert blocks on synthetic Gaussian and sparse-Laplace probes; "
+            "does not load the full causal LM or verify end-to-end Hugging Face logits."
+        ),
         "gate": {"min_cosine_sim": 0.999999, "max_rel_l2": 1e-5},
         "max_abs_err": max_abs_err,
         "max_rel_l2": max_rel_l2,

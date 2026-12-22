@@ -34,13 +34,20 @@ from .gguf import (
     DECODABLE_GGUF_TYPES,
     GGML_BLOCK_INFO,
     decode_gguf_blocks,
+    decode_gguf_to_f32,
     find_gguf_down_tensors,
     group_split_ggufs,
     merge_gguf_headers,
     parse_gguf_local,
     parse_gguf_remote,
 )
-from .hf_range import GatedRepoError, HFRangeClient, RepoNotFoundError
+from .hf_range import (
+    BudgetExceededError,
+    GatedRepoError,
+    HFRangeClient,
+    RepoNotFoundError,
+    gb_to_cap_bytes,
+)
 from .safetensors_io import (
     inspect_gguf,
     load_local_safetensors_index,
@@ -50,6 +57,7 @@ from .safetensors_io import (
 )
 
 ProgressFn = Callable[[dict[str, Any]], None]
+_QUICK_REMOTE_TENSOR_CAP_BYTES = 12 * 1024 * 1024
 
 
 def _resolve_out_axis(eff_shape: tuple[int, int], hidden_size: int | None, default_axis: int = 0) -> int:
@@ -71,6 +79,23 @@ def _pick_even(items: list[int], count: int) -> list[int]:
     return [items[i] for i in idx]
 
 
+def _pick_row_spans(total_rows: int, max_rows: int, max_spans: int = 4) -> list[tuple[int, int]]:
+    """Pick evenly distributed contiguous row spans covering <= max_rows complete rows."""
+    if total_rows <= 0 or max_rows <= 0:
+        return []
+    take = min(total_rows, max_rows)
+    if take >= total_rows:
+        return [(0, total_rows)]
+    n_spans = min(max_spans, take)
+    span_len = max(1, take // n_spans)
+    n_spans = max(1, take // span_len)
+    if n_spans == 1:
+        start = max(0, (total_rows - span_len) // 2)
+        return [(start, span_len)]
+    starts = sorted(set(int(x) for x in np.linspace(0, total_rows - span_len, n_spans, dtype=int)))
+    return [(s, span_len) for s in starts]
+
+
 def _emit(cb: ProgressFn | None, **payload: Any) -> None:
     if cb is not None:
         cb(payload)
@@ -80,8 +105,13 @@ def _is_remote_repo(target: str) -> bool:
     p = Path(target)
     if p.exists():
         return False
+    if target.startswith(("/", ".", "~", "\\")) or "\\" in target:
+        return False
+    if target.lower().endswith((".gguf", ".safetensors", ".json")):
+        return False
     # Repo IDs look like "org/name"
-    return "/" in target and not target.startswith(("/", ".", "~"))
+    parts = [part for part in target.split("/") if part]
+    return len(parts) == 2 and all(part not in (".", "..") for part in parts)
 
 
 def _build_honest_catches(
@@ -91,8 +121,14 @@ def _build_honest_catches(
     savings: dict[str, Any],
     paired_checks: list[dict[str, Any]],
     mode: str,
+    row_sliced_tensors: int = 0,
 ) -> list[str]:
     catches: list[str] = []
+    if row_sliced_tensors > 0:
+        catches.append(
+            f"Row-sliced sampling: {row_sliced_tensors} tensors exceeded the 12 MiB per-tensor remote cap; "
+            "their dead-neuron percentages are estimates over sampled leading rows, not exhaustive columns."
+        )
 
     if summary.get("neg_zero_elems", 0) > 0:
         share = summary.get("neg_zero_share_pct", 0.0)
@@ -163,27 +199,40 @@ def _scan_gguf_with_sampling(
     net_bytes_fn: Callable[[], int] | None = None,
     cap_bytes: int = int(2.0 * 1024 ** 3),
     progress_cb: ProgressFn | None = None,
+    rms_thresh: float = 1e-4,
 ) -> dict[str, Any]:
-    """Scan a local or remote GGUF (single or split) by Range-sampling down_proj blocks."""
+    """Scan GGUF ffn_down tensors by sampling complete rows and counting dead columns.
+
+    A dead neuron is a full input-channel column (ne0 index) that decodes to zero
+    across all output rows. GGUF quant blocks (32/256 contiguous ne0 elements in
+    one row) are reported separately as block telemetry and are never called
+    dead neurons.
+    """
     down_tensors = find_gguf_down_tensors(merged["tensors"])
     n_layers = len(down_tensors)
     budget = _scan_mode_budget(mode, source == "hf_http_range", max(1, n_layers))
     idxs = _pick_even(list(range(n_layers)), min(n_layers, budget["layers"]))
     chosen = [down_tensors[i] for i in idxs]
 
-    # Sample up to 64 KiB (or 256 KiB in deep mode) per layer tensor to stay fast & light
+    # Total complete-row sample budget per layer tensor (spread over rows/experts).
     sample_cap = 64 * 1024 if mode == "quick" else (256 * 1024 if mode == "deep" else 1024 * 1024)
 
     per_layer: list[dict[str, Any]] = []
+    layer_alive_widths: list[dict[str, Any]] = []
     tot_elems = 0
     tot_zero = 0
     tot_pos_z = 0
     tot_neg_z = 0
+    tot_neurons = 0
+    tot_dead = 0
+    tot_near_cols = 0
+    tot_near_1e4_cols = 0
     tot_blocks = 0
     tot_zero_blocks = 0
     tot_zero_scale_blocks = 0
     tot_near_blocks = 0
     tot_bytes_sampled = 0
+    row_sampled_any = False
 
     for i_c, (L, t) in enumerate(chosen):
         tname = t["type"]
@@ -191,101 +240,233 @@ def _scan_gguf_with_sampling(
         blk_info = GGML_BLOCK_INFO.get(tname)
         if not blk_info or tname not in DECODABLE_GGUF_TYPES or est_b <= 0:
             continue
-        _, b_per_blk = blk_info
-        read_len = min(est_b, (sample_cap // b_per_blk) * b_per_blk)
-        if read_len < b_per_blk:
+        elems_per_blk, b_per_blk = blk_info
+        if elems_per_blk <= 0 or b_per_blk <= 0:
             continue
-        if net_bytes_fn is not None and (net_bytes_fn() + read_len > cap_bytes):
-            break
+        dims = [int(x) for x in t["shape"]]
+        if len(dims) < 2:
+            continue
+        cols = dims[0]  # ggml ne0 = fastest dim = input/intermediate channels
+        rows = dims[1]
+        n_exp = dims[2] if len(dims) >= 3 else 1
+        if cols <= 0 or rows <= 0 or n_exp <= 0 or cols % elems_per_blk != 0:
+            continue
+        row_bytes = (cols // elems_per_blk) * b_per_blk
+        if row_bytes <= 0 or row_bytes > sample_cap:
+            continue
+
+        max_rows_total = max(1, sample_cap // row_bytes)
+        max_experts = max(1, min(n_exp, int(budget["p1_experts"]), max_rows_total))
+        selected_exps = _pick_even(list(range(n_exp)), max_experts)
+        if not selected_exps:
+            continue
+        per_exp_rows = max(1, min(rows, max_rows_total // len(selected_exps)))
+        if per_exp_rows < rows:
+            row_sampled_any = True
+
+        layer_elems = 0
+        layer_zero = 0
+        layer_pos = 0
+        layer_neg = 0
+        layer_neurons = 0
+        layer_dead = 0
+        layer_near_cols = 0
+        layer_near_1e4_cols = 0
+        layer_sq_sum = 0.0
+        layer_vals_seen = 0
+        layer_blocks = 0
+        layer_zero_blocks = 0
+        layer_zero_scale_blocks = 0
+        layer_near_blocks = 0
+        layer_rows_sampled = 0
+        alive_widths: list[int] = []
+        expert_dead_pcts: list[float] = []
 
         shard = t.get("shard", merged["path"])
-        abs_off = int(t["abs_offset"])
-        raw = fetch_range(shard, abs_off, read_len)
-        st = decode_gguf_blocks(raw, tname)
-        if not st.get("supported"):
+        tensor_off = int(t["abs_offset"])
+        for E in selected_exps:
+            spans = _pick_row_spans(rows, per_exp_rows)
+            if not spans:
+                continue
+            nonzero_cols = np.zeros(cols, dtype=bool)
+            sq_sum_cols = np.zeros(cols, dtype=np.float64)
+            rows_seen = 0
+            for r0, rlen in spans:
+                read_len = rlen * row_bytes
+                if net_bytes_fn is not None and net_bytes_fn() + read_len > cap_bytes:
+                    break
+                off = tensor_off + (E * rows + r0) * row_bytes
+                raw = fetch_range(shard, off, read_len)
+                if len(raw) < read_len:
+                    break
+                decoded = decode_gguf_to_f32(raw, tname)
+                if decoded is None:
+                    break
+                vals, _ = decoded
+                want = rlen * cols
+                if vals.size < want:
+                    break
+                mat = vals[:want].reshape(rlen, cols)
+                tot_bytes_sampled += len(raw)
+                stb = decode_gguf_blocks(raw, tname)
+                if stb.get("supported"):
+                    layer_blocks += int(stb.get("total_blocks", 0))
+                    layer_zero_blocks += int(stb.get("zero_blocks", 0))
+                    layer_zero_scale_blocks += int(stb.get("zero_scale_blocks", 0))
+                    layer_near_blocks += int(stb.get("near_zero_blocks", 0))
+
+                zmask = mat == 0.0
+                zc = int(np.count_nonzero(zmask))
+                neg = int(np.count_nonzero(zmask & np.signbit(mat)))
+                layer_elems += int(mat.size)
+                layer_zero += zc
+                layer_neg += neg
+                layer_pos += zc - neg
+                nonzero_cols |= np.any(~zmask, axis=0)
+                sq_sum_cols += np.sum(mat.astype(np.float64) ** 2, axis=0)
+                rows_seen += rlen
+                layer_rows_sampled += rlen
+
+            if rows_seen <= 0:
+                continue
+            layer_sq_sum += float(np.sum(sq_sum_cols))
+            rms_cols = np.sqrt(sq_sum_cols / float(rows_seen))
+            near_mask = rms_cols < rms_thresh
+            near_cnt = int(np.count_nonzero(near_mask))
+            near_1e4_cnt = int(np.count_nonzero(rms_cols < 1e-4))
+            dead_mask = ~nonzero_cols
+            dead_cnt = int(np.count_nonzero(dead_mask))
+            layer_neurons += cols
+            layer_dead += dead_cnt
+            layer_near_cols += near_cnt
+            layer_near_1e4_cols += near_1e4_cnt
+            layer_vals_seen += rows_seen * cols
+            alive_widths.append(cols - dead_cnt)
+            expert_dead_pcts.append(100.0 * dead_cnt / cols)
+
+        if layer_neurons == 0 or not alive_widths:
             continue
 
-        tot_bytes_sampled += len(raw)
-        tot_elems += int(st["total_elems"])
-        tot_zero += int(st["zero_elems"])
-        tot_pos_z += int(st.get("pos_zero_elems", 0))
-        tot_neg_z += int(st.get("neg_zero_elems", 0))
-        n_b = int(st["total_blocks"])
-        zb = int(st["zero_blocks"])
-        zsb = int(st["zero_scale_blocks"])
-        nb = int(st["near_zero_blocks"])
-        tot_blocks += n_b
-        tot_zero_blocks += zb
-        tot_zero_scale_blocks += zsb
-        tot_near_blocks += nb
+        n_sampled = len(alive_widths)
+        zero_elem_pct = (100.0 * layer_zero / layer_elems) if layer_elems else 0.0
+        dead_pct = (100.0 * layer_dead / layer_neurons) if layer_neurons else 0.0
+        near_pct = (100.0 * layer_near_cols / layer_neurons) if layer_neurons else 0.0
+        near_1e4_pct = (100.0 * layer_near_1e4_cols / layer_neurons) if layer_neurons else 0.0
+        layer_rms = (layer_sq_sum / layer_vals_seen) ** 0.5 if layer_vals_seen else 0.0
+        layer_zero_scale_pct = (
+            100.0 * layer_zero_scale_blocks / layer_blocks if layer_blocks else 0.0
+        )
 
-        zero_elem_pct = (100.0 * st["zero_elems"] / st["total_elems"]) if st["total_elems"] else 0.0
-        dead_blk_pct = (100.0 * zb / n_b) if n_b else 0.0
-        eff_dead_pct = (100.0 * max(zb, zsb) / n_b) if n_b else 0.0
-        near_blk_pct = (100.0 * nb / n_b) if n_b else 0.0
-        n_exp = int(t["shape"][2]) if len(t["shape"]) >= 3 else 1
+        tot_elems += layer_elems
+        tot_zero += layer_zero
+        tot_pos_z += layer_pos
+        tot_neg_z += layer_neg
+        tot_neurons += layer_neurons
+        tot_dead += layer_dead
+        tot_near_cols += layer_near_cols
+        tot_near_1e4_cols += layer_near_1e4_cols
+        tot_blocks += layer_blocks
+        tot_zero_blocks += layer_zero_blocks
+        tot_zero_scale_blocks += layer_zero_scale_blocks
+        tot_near_blocks += layer_near_blocks
 
         per_layer.append(
             {
                 "layer": L,
                 "dtype": f"GGUF_{tname}",
-                "raw_shape": t["shape"],
-                "eff_shape": t["shape"],
-                "sampled_experts": 1,
+                "raw_shape": dims,
+                "eff_shape": list(reversed(dims)),
+                "sampled_experts": n_sampled,
                 "total_experts": n_exp,
                 "escalated": False,
                 "zero_elem_pct": round(zero_elem_pct, 6),
-                "pos_zero": int(st.get("pos_zero_elems", 0)),
-                "neg_zero": int(st.get("neg_zero_elems", 0)),
-                "dead_neurons": zb,
-                "neurons": n_b,
-                "dead_neuron_pct": round(dead_blk_pct, 6),
-                "effective_dead_neurons": max(zb, zsb),
-                "effective_dead_neuron_pct": round(eff_dead_pct, 6),
-                "dead_blocks32": zb,
+                "pos_zero": layer_pos,
+                "neg_zero": layer_neg,
+                "dead_neurons": layer_dead,
+                "neurons": layer_neurons,
+                "dead_neuron_pct": round(dead_pct, 6),
+                "effective_dead_neurons": layer_dead,
+                "effective_dead_neuron_pct": round(dead_pct, 6),
+                "zero_quant_blocks": layer_zero_blocks,
+                "total_quant_blocks": layer_blocks,
+                "quant_block_elems": elems_per_blk,
+                "sampled_rows": layer_rows_sampled,
+                "rows_per_expert": rows,
+                "columns_per_expert": cols,
                 "est_layer_gib": round(est_b / (1024 ** 3), 4),
-                "est_dead_gib": round((est_b / (1024 ** 3)) * (eff_dead_pct / 100.0), 4),
-                "min_alive": max(0, n_b - max(zb, zsb)),
-                "max_alive": max(0, n_b - max(zb, zsb)),
-                "mean_alive": float(max(0, n_b - max(zb, zsb))),
-                "expert_dead_pct_range": [round(eff_dead_pct, 2), round(eff_dead_pct, 2)],
+                "est_dead_gib": round((est_b / (1024 ** 3)) * (dead_pct / 100.0), 4),
+                "min_alive": min(alive_widths),
+                "max_alive": max(alive_widths),
+                "mean_alive": round(float(np.mean(alive_widths)), 1),
+                "expert_dead_pct_range": [
+                    round(min(expert_dead_pcts), 2),
+                    round(max(expert_dead_pcts), 2),
+                ],
                 "near_zero": {
-                    "rms_thresh": 1e-4,
-                    "rms_lt_thresh_pct": round(near_blk_pct, 6),
-                    "rms_lt_1e4_pct": round(near_blk_pct, 6),
-                    "block_rms": round(float(st.get("rms", 0.0) or 0.0), 6),
+                    "rms_thresh": rms_thresh,
+                    "rms_lt_thresh": layer_near_cols,
+                    "rms_lt_thresh_pct": round(near_pct, 6),
+                    "rms_lt_1e4": layer_near_1e4_cols,
+                    "rms_lt_1e4_pct": round(near_1e4_pct, 6),
+                    "block_rms": round(float(layer_rms), 6),
                 },
                 "scale_stats": {
                     "scale_dtype": tname,
-                    "zero_scale_blocks": zsb,
-                    "total_scale_blocks": n_b,
-                    "zero_scale_pct": round((100.0 * zsb / n_b) if n_b else 0.0, 6),
+                    "zero_scale_blocks": layer_zero_scale_blocks,
+                    "total_scale_blocks": layer_blocks,
+                    "zero_scale_pct": round(layer_zero_scale_pct, 6),
+                    "near_zero_blocks": layer_near_blocks,
                 },
+            }
+        )
+        bytes_per_neuron = rows * (b_per_blk / float(elems_per_blk))
+        layer_alive_widths.append(
+            {
+                "layer": L,
+                "total_width": cols,
+                "alive_widths": alive_widths,
+                "bytes_per_neuron": bytes_per_neuron,
+                "total_experts": n_exp,
             }
         )
         _emit(
             progress_cb,
             stage="phase1",
-            message=f"GGUF L{L:02d} ({tname}): {eff_dead_pct:.2f}% dead blocks",
+            message=f"GGUF L{L:02d} ({tname}): {dead_pct:.2f}% dead neuron columns",
             pct=15 + int(75 * (i_c + 1) / max(1, len(chosen))),
         )
 
-    dead_blk_pct_all = (100.0 * tot_zero_blocks / tot_blocks) if tot_blocks else 0.0
-    eff_dead_pct_all = (100.0 * max(tot_zero_blocks, tot_zero_scale_blocks) / tot_blocks) if tot_blocks else 0.0
-    near_pct_all = (100.0 * tot_near_blocks / tot_blocks) if tot_blocks else 0.0
+    pooled_dead_pct = (100.0 * tot_dead / tot_neurons) if tot_neurons else 0.0
+    pooled_near_pct = (100.0 * tot_near_cols / tot_neurons) if tot_neurons else 0.0
+    pooled_near_1e4_pct = (100.0 * tot_near_1e4_cols / tot_neurons) if tot_neurons else 0.0
     zero_elem_pct_all = (100.0 * tot_zero / tot_elems) if tot_elems else 0.0
+    zero_blk_pct_all = (100.0 * tot_zero_blocks / tot_blocks) if tot_blocks else 0.0
+    zero_scale_pct_all = (100.0 * tot_zero_scale_blocks / tot_blocks) if tot_blocks else 0.0
     net_bytes = net_bytes_fn() if net_bytes_fn is not None else 0
+    unbiased = compute_layer_weighted_summary(per_layer)
+    savings = compute_savings_breakdown(layer_alive_widths, layers_total=n_layers)
 
-    catches = [merged["note"]]
+    catches: list[str] = [merged["note"]]
+    if per_layer:
+        catches.append(
+            "GGUF dead-neuron percentages are column estimates from evenly distributed sampled "
+            "complete rows; quant-block zero counts are reported separately as zero_quant_blocks "
+            "and are not counted as dead neurons."
+        )
+    if tot_zero_blocks > 0:
+        catches.append(
+            f"Zero quant blocks: {tot_zero_blocks:,} / {tot_blocks:,} sampled blocks "
+            f"({zero_blk_pct_all:.3f}%) decode to all-zero values (separate from dead neuron columns)."
+        )
     if tot_zero_scale_blocks > 0:
         catches.append(
             f"Zero GGUF block scales detected: {tot_zero_scale_blocks:,} / {tot_blocks:,} "
-            f"({100.0 * tot_zero_scale_blocks / max(1, tot_blocks):.3f}%) sampled blocks have zero scale."
+            f"({zero_scale_pct_all:.3f}%) sampled blocks have zero scale."
         )
-    if dead_blk_pct_all == 0.0 and zero_elem_pct_all > 5.0:
+    if pooled_dead_pct == 0.0 and zero_elem_pct_all > 5.0:
         catches.append(
             f"Normal quantization rounding: {zero_elem_pct_all:.2f}% decoded elements are exact zero, "
-            "yet 0.0000% of full superblocks are dead."
+            "yet 0.0000% of sampled neuron columns are dead."
         )
 
     return {
@@ -295,6 +476,11 @@ def _scan_gguf_with_sampling(
         "target": target_str,
         "source": source,
         "format": "gguf",
+        "weight_dtype": (
+            f"GGUF ({', '.join(merged['quantized_types'][:3])})"
+            if merged.get("quantized_types")
+            else "GGUF"
+        ),
         "mode": mode,
         "coverage": "sampled" if per_layer else "metadata_only",
         "arch_family": merged["architecture"],
@@ -305,7 +491,13 @@ def _scan_gguf_with_sampling(
         "layers_total": n_layers,
         "layers_scanned": len(per_layer),
         "escalated_layers": [],
-        "rms_thresh": 1e-4,
+        "row_sliced_tensors": sum(
+            1
+            for p in per_layer
+            if p["sampled_rows"] < p["rows_per_expert"] * p["sampled_experts"]
+        ),
+        "partial_row_sampling": bool(row_sampled_any),
+        "rms_thresh": rms_thresh,
         "network_bytes_downloaded": net_bytes,
         "network_mb_downloaded": round(net_bytes / 1e6, 2),
         "elapsed_sec": round(time.time() - t0, 3),
@@ -326,48 +518,49 @@ def _scan_gguf_with_sampling(
         "summary": {
             "sampled_tensors": len(per_layer),
             "total_bytes": tot_bytes_sampled,
-            "dead_bytes": int(round(tot_bytes_sampled * (eff_dead_pct_all / 100.0))),
+            "dead_bytes": int(round(tot_bytes_sampled * (pooled_dead_pct / 100.0))),
             "total_elems": tot_elems,
             "pos_zero_elems": tot_pos_z,
             "neg_zero_elems": tot_neg_z,
             "zero_elems": tot_zero,
             "zero_elem_pct": round(zero_elem_pct_all, 6),
             "neg_zero_share_pct": (100.0 * tot_neg_z / tot_zero) if tot_zero else 0.0,
-            "neurons": tot_blocks,
-            "dead_neurons": tot_zero_blocks,
-            "dead_neuron_pct": round(dead_blk_pct_all, 6),
-            "effective_dead_neurons": max(tot_zero_blocks, tot_zero_scale_blocks),
-            "effective_dead_neuron_pct": round(eff_dead_pct_all, 6),
-            "blocks32": tot_blocks,
-            "dead_blocks32": tot_zero_blocks,
-            "dead_block32_pct": round(dead_blk_pct_all, 6),
+            "neurons": tot_neurons,
+            "dead_neurons": tot_dead,
+            "dead_neuron_pct": round(pooled_dead_pct, 6),
+            "effective_dead_neurons": tot_dead,
+            "effective_dead_neuron_pct": round(pooled_dead_pct, 6),
+            "zero_quant_blocks": tot_zero_blocks,
+            "total_quant_blocks": tot_blocks,
+            "zero_quant_block_pct": round(zero_blk_pct_all, 6),
+            "near_zero": {
+                "tensors": len(per_layer),
+                "neurons": tot_neurons,
+                "rms_thresh": rms_thresh,
+                "rms_lt_thresh": tot_near_cols,
+                "rms_lt_thresh_pct": round(pooled_near_pct, 6),
+                "rms_lt_1e4": tot_near_1e4_cols,
+                "rms_lt_1e4_pct": round(pooled_near_1e4_pct, 6),
+            },
             "scale_stats": {
                 "zero_scale_blocks": tot_zero_scale_blocks,
                 "total_scale_blocks": tot_blocks,
-                "zero_scale_pct": round((100.0 * tot_zero_scale_blocks / tot_blocks) if tot_blocks else 0.0, 6),
-                "sample_scale_dtype": (merged["quantized_types"][0] if merged["quantized_types"] else "GGUF"),
+                "zero_scale_pct": round(zero_scale_pct_all, 6),
+                "near_zero_blocks": tot_near_blocks,
+                "sample_scale_dtype": (
+                    merged["quantized_types"][0] if merged["quantized_types"] else "GGUF"
+                ),
             },
         },
-        "unbiased": {
-            "dead_neuron_pct": round(dead_blk_pct_all, 6),
-            "effective_dead_neuron_pct": round(eff_dead_pct_all, 6),
-            "near_zero_rms_pct": round(near_pct_all, 6),
-            "zero_elem_pct": round(zero_elem_pct_all, 6),
-            "total_est_neurons": tot_blocks,
-            "est_dead_neurons": float(tot_zero_blocks),
-            "est_effective_dead_neurons": float(max(tot_zero_blocks, tot_zero_scale_blocks)),
-            "est_near_zero_neurons": float(tot_near_blocks),
-            "naive_pooled_dead_pct": round(dead_blk_pct_all, 6),
-            "sampling_bias_pp": 0.0,
-        },
-        "savings": compute_savings_breakdown([]),
+        "unbiased": unbiased,
+        "savings": savings,
         "per_layer": per_layer,
         "paired_up_proj_checks": [],
         "honest_catches": catches,
     }
 
 
-def _scan_gguf_target(path: Path, t0: float, mode: str = "quick", progress_cb: ProgressFn | None = None) -> dict[str, Any]:
+def _scan_gguf_target(path: Path, t0: float, mode: str = "quick", progress_cb: ProgressFn | None = None, rms_thresh: float = 1e-4) -> dict[str, Any]:
     # Discover split GGUF siblings if applicable
     ggufs = sorted(str(p) for p in path.parent.glob("*.gguf"))
     groups = group_split_ggufs(ggufs)
@@ -392,6 +585,7 @@ def _scan_gguf_target(path: Path, t0: float, mode: str = "quick", progress_cb: P
         mode=mode,
         t0=t0,
         progress_cb=progress_cb,
+        rms_thresh=rms_thresh,
     )
 
 
@@ -436,13 +630,14 @@ def scan_target(
     """
     t0 = time.time()
     target_str = str(target).strip()
+    cap_bytes = gb_to_cap_bytes(max_gb)
     is_remote = _is_remote_repo(target_str)
 
     if not is_remote:
         p = Path(target_str)
         if p.is_file() and p.suffix.lower() == ".gguf":
             _emit(progress_cb, stage="gguf", message=f"Scanning GGUF blocks: {p.name}", pct=20)
-            rep = _scan_gguf_target(p, t0, mode=mode, progress_cb=progress_cb)
+            rep = _scan_gguf_target(p, t0, mode=mode, progress_cb=progress_cb, rms_thresh=rms_thresh)
             _emit(progress_cb, stage="done", message="GGUF scan complete", pct=100)
             return rep
         if p.is_dir():
@@ -450,11 +645,10 @@ def scan_target(
             sts = list(p.glob("*.safetensors"))
             if ggufs and not sts:
                 _emit(progress_cb, stage="gguf", message=f"Scanning local GGUF dir: {p.name}", pct=20)
-                rep = _scan_gguf_target(ggufs[0], t0, mode=mode, progress_cb=progress_cb)
+                rep = _scan_gguf_target(ggufs[0], t0, mode=mode, progress_cb=progress_cb, rms_thresh=rms_thresh)
                 _emit(progress_cb, stage="done", message="GGUF scan complete", pct=100)
                 return rep
 
-    cap_bytes = int(float(max_gb) * (1024 ** 3))
     client: HFRangeClient | None = None
     local_root: Path | None = None
     local_hdr_cache: dict[str, tuple[int, dict[str, Any]]] = {}
@@ -502,6 +696,7 @@ def scan_target(
                 net_bytes_fn=client.tracker.get,
                 cap_bytes=cap_bytes,
                 progress_cb=progress_cb,
+                rms_thresh=rms_thresh,
             )
             _emit(progress_cb, stage="done", message="Remote GGUF scan complete", pct=100, bytes_downloaded=client.tracker.get())
             return rep
@@ -541,13 +736,17 @@ def scan_target(
                 local_hdr_cache[full] = parse_safetensors_header(full)
         return {sh: local_hdr_cache[str(resolve_shard_path(local_root, sh))] for sh in set(shards)}
 
-    def fetch_raw_and_info(key: str, hdrs: dict[str, tuple[int, dict[str, Any]]]) -> tuple[bytes, str, tuple[int, ...]]:
+    def fetch_raw_and_info(
+        key: str,
+        hdrs: dict[str, tuple[int, dict[str, Any]]],
+        reserved: bool = False,
+    ) -> tuple[bytes, str, tuple[int, ...]]:
         sh = wm[key]
         ds, meta = hdrs[sh]
         info = meta[key]
         if is_remote:
             assert client is not None
-            raw = client.fetch_tensor_raw(sh, info)
+            raw = client.fetch_tensor_raw(sh, info, reserved=reserved)
         else:
             assert local_root is not None
             s0, s1 = info["data_offsets"]
@@ -559,13 +758,14 @@ def scan_target(
         hdrs: dict[str, tuple[int, dict[str, Any]]],
         rel_start: int,
         rel_end: int,
+        reserved: bool = False,
     ) -> tuple[bytes, str, tuple[int, ...]]:
         sh = wm[key]
         ds, meta = hdrs[sh]
         info = meta[key]
         if is_remote:
             assert client is not None
-            raw = client.fetch_tensor_slice_raw(sh, info, rel_start, rel_end)
+            raw = client.fetch_tensor_slice_raw(sh, info, rel_start, rel_end, reserved=reserved)
         else:
             assert local_root is not None
             s0, _ = info["data_offsets"]
@@ -578,6 +778,7 @@ def scan_target(
         default_out_axis: int = 0,
         fetch_scale: bool = True,
         max_sample_bytes: int | None = None,
+        prepaid: bool = False,
     ) -> dict[str, Any]:
         sh = wm[key]
         _, meta = hdrs[sh]
@@ -603,27 +804,29 @@ def scan_target(
             and shape[0] >= 16
         ):
             row_bytes = total_b // shape[0]
-            if row_bytes > 0:
-                n_rows = max(16, min(shape[0], max_sample_bytes // row_bytes))
-                raw, _, _ = fetch_slice_raw(key, hdrs, 0, n_rows * row_bytes)
+            if row_bytes > 0 and row_bytes <= max_sample_bytes:
+                n_rows = max(1, min(shape[0], max_sample_bytes // row_bytes))
+                raw, _, _ = fetch_slice_raw(key, hdrs, 0, n_rows * row_bytes, reserved=prepaid)
                 shape = (n_rows, shape[1])
                 row_sliced = True
             else:
-                raw, st_dtype, shape = fetch_raw_and_info(key, hdrs)
+                raw, st_dtype, shape = fetch_raw_and_info(key, hdrs, reserved=prepaid)
         else:
-            raw, st_dtype, shape = fetch_raw_and_info(key, hdrs)
+            raw, st_dtype, shape = fetch_raw_and_info(key, hdrs, reserved=prepaid)
 
         eff_cols = shape[1] * 2 if eff_dt in ("U8", "I8") else shape[1]
-        out_axis = _resolve_out_axis((shape[0], eff_cols), plan.hidden_size, default_axis=default_out_axis)
         if row_sliced:
-            # Row-sliced sample preserves exact rows (use out_axis=0 to avoid false dead cols across partial rows)
-            out_axis = 0
+            # Complete rows are preserved; preserve the caller's neuron axis:
+            # down_proj columns (0) remain columns, up_proj rows (1) remain sampled neuron rows.
+            out_axis = default_out_axis
+        else:
+            out_axis = _resolve_out_axis((shape[0], eff_cols), plan.hidden_size, default_axis=default_out_axis)
 
         if fetch_scale and eff_dt in ("U8", "I8") and not row_sliced:
             skey = find_scale_key(wm, key)
             if skey:
                 s_hdrs = ensure_shard_headers([wm[skey]])
-                sc_raw, sc_dt, sc_shape = fetch_raw_and_info(skey, s_hdrs)
+                sc_raw, sc_dt, sc_shape = fetch_raw_and_info(skey, s_hdrs, reserved=False)
 
         rec = analyze_tensor(
             raw,
@@ -638,6 +841,7 @@ def scan_target(
         )
         if row_sliced:
             rec["row_sliced"] = True
+            rec["sampled_rows"] = int(shape[0])
         return rec
 
     all_recs: list[dict[str, Any]] = []
@@ -647,7 +851,7 @@ def scan_target(
     paired_checks: list[dict[str, Any]] = []
     layer_alive_widths: list[dict[str, Any]] = []
 
-    quick_remote_tensor_cap = (12 * 1024 * 1024) if (is_remote and mode == "quick") else None
+    quick_remote_tensor_cap = _QUICK_REMOTE_TENSOR_CAP_BYTES if (is_remote and mode == "quick") else None
 
     if plan.kind == "moe_2d":
         p1_plan: list[tuple[int, int, str]] = []
@@ -677,14 +881,19 @@ def scan_target(
                     info = hdrs[sh][1][k]
                     sz = info["data_offsets"][1] - info["data_offsets"][0]
                     res_sz = min(sz, quick_remote_tensor_cap) if quick_remote_tensor_cap else sz
-                    if not client.tracker.reserve(res_sz, allow_first=True):
+                    if not client.tracker.reserve(res_sz):
                         continue
-                futs[ex.submit(analyze_item_2d, k, hdrs, 0, True, quick_remote_tensor_cap)] = (L, E, res_sz)
+                futs[
+                    ex.submit(analyze_item_2d, k, hdrs, 0, True, quick_remote_tensor_cap, is_remote)
+                ] = (L, E, res_sz)
             for fut in as_completed(futs):
                 L, E, res_sz = futs[fut]
                 if is_remote and client is not None and res_sz:
                     client.tracker.release(res_sz)
-                rec = fut.result()
+                try:
+                    rec = fut.result()
+                except BudgetExceededError:
+                    continue
                 recs_by_layer[L][E] = rec
                 done += 1
                 if done % max(1, len(futs) // 8) == 0 or done == len(futs):
@@ -738,10 +947,16 @@ def scan_target(
                         s2.append(wm[sk])
                 hdrs.update(ensure_shard_headers(s2))
                 with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-                    futs = {ex.submit(analyze_item_2d, k, hdrs, 0, True): (L, E) for L, E, k in p2_plan}
+                    futs = {
+                        ex.submit(analyze_item_2d, k, hdrs, 0, True, None, False): (L, E)
+                        for L, E, k in p2_plan
+                    }
                     for fut in as_completed(futs):
                         L, E = futs[fut]
-                        recs_by_layer[L][E] = fut.result()
+                        try:
+                            recs_by_layer[L][E] = fut.result()
+                        except BudgetExceededError:
+                            continue
 
         # Paired up_proj spot-checks
         if budget["paired"] > 0 and plan.routed_up:
@@ -768,24 +983,34 @@ def scan_target(
                 hdrs.update(ensure_shard_headers([wm[k] for _, _, k in pairs]))
                 with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
                     futs = {
-                        ex.submit(analyze_item_2d, k, hdrs, 1, True, quick_remote_tensor_cap): (L, E)
+                        ex.submit(analyze_item_2d, k, hdrs, 1, True, quick_remote_tensor_cap, False): (L, E)
                         for L, E, k in pairs
                     }
                     for fut in as_completed(futs):
                         L, E = futs[fut]
-                        up_rec = fut.result()
+                        try:
+                            up_rec = fut.result()
+                        except BudgetExceededError:
+                            continue
                         dn_rec = recs_by_layer[L][E]
-                        same_n = up_rec["neurons"] == dn_rec["neurons"]
-                        both_exact = (
-                            int(np.count_nonzero(up_rec["dead_mask"] & dn_rec["dead_mask"])) if same_n else None
-                        )
-                        both_near = None
-                        if same_n and "near_stats" in up_rec and "near_stats" in dn_rec:
-                            both_near = int(
-                                np.count_nonzero(
-                                    up_rec["near_stats"]["near_thresh_mask"] & dn_rec["near_stats"]["near_thresh_mask"]
-                                )
-                            )
+                        up_dead = np.asarray(up_rec["dead_mask"], dtype=bool)
+                        dn_dead = np.asarray(dn_rec["dead_mask"], dtype=bool)
+                        up_sliced = bool(up_rec.get("row_sliced"))
+                        compared_over = "full"
+                        both_exact: int | None = None
+                        if up_dead.size == dn_dead.size:
+                            both_exact = int(np.count_nonzero(up_dead & dn_dead))
+                        elif up_sliced and up_dead.size < dn_dead.size:
+                            both_exact = int(np.count_nonzero(up_dead & dn_dead[: up_dead.size]))
+                            compared_over = "sampled_prefix_rows"
+                        both_near: int | None = None
+                        if "near_stats" in up_rec and "near_stats" in dn_rec:
+                            up_near = np.asarray(up_rec["near_stats"]["near_thresh_mask"], dtype=bool)
+                            dn_near = np.asarray(dn_rec["near_stats"]["near_thresh_mask"], dtype=bool)
+                            if up_near.size == dn_near.size:
+                                both_near = int(np.count_nonzero(up_near & dn_near))
+                            elif up_sliced and up_near.size < dn_near.size:
+                                both_near = int(np.count_nonzero(up_near & dn_near[: up_near.size]))
                         paired_checks.append(
                             {
                                 "layer": L,
@@ -793,6 +1018,8 @@ def scan_target(
                                 "neurons": dn_rec["neurons"],
                                 "down_exact_dead": dn_rec["dead_neurons"],
                                 "up_exact_dead": up_rec["dead_neurons"],
+                                "up_row_sliced": up_sliced,
+                                "pair_compared_over": compared_over,
                                 "both_exact_dead": both_exact,
                                 "down_near_thresh": dn_rec["near_stats"]["rms_lt_thresh"] if "near_stats" in dn_rec else None,
                                 "up_near_thresh": up_rec["near_stats"]["rms_lt_thresh"] if "near_stats" in up_rec else None,
@@ -903,15 +1130,20 @@ def scan_target(
                     info = hdrs[wm[k]][1][k]
                     sz = info["data_offsets"][1] - info["data_offsets"][0]
                     res_sz = min(sz, quick_remote_tensor_cap) if quick_remote_tensor_cap else sz
-                    if not client.tracker.reserve(res_sz, allow_first=True):
+                    if not client.tracker.reserve(res_sz):
                         continue
-                futs[ex.submit(analyze_item_2d, k, hdrs, 0, True, quick_remote_tensor_cap)] = (L, res_sz)
+                futs[
+                    ex.submit(analyze_item_2d, k, hdrs, 0, True, quick_remote_tensor_cap, is_remote)
+                ] = (L, res_sz)
             done = 0
             for fut in as_completed(futs):
                 L, res_sz = futs[fut]
                 if is_remote and client is not None and res_sz:
                     client.tracker.release(res_sz)
-                recs_by_layer[L][0] = fut.result()
+                try:
+                    recs_by_layer[L][0] = fut.result()
+                except BudgetExceededError:
+                    continue
                 done += 1
                 _emit(
                     progress_cb,
@@ -971,6 +1203,7 @@ def scan_target(
             "mean_alive": round(float(np.mean(alive_widths)), 1),
             "expert_dead_pct_range": [round(min(dead_pcts), 2), round(max(dead_pcts), 2)],
             "expert_dead_pcts": [round(x, 3) for x in dead_pcts],
+            "row_sliced_tensors": sum(1 for r in lrecs if r.get("row_sliced")),
         }
         if "trellis_stats" in lrecs[0]:
             entry["trellis_stats"] = lrecs[0]["trellis_stats"]
@@ -1014,7 +1247,10 @@ def scan_target(
     )
     coverage = "exhaustive" if is_exhaustive else "sampled"
 
-    catches = _build_honest_catches(plan, summary, unbiased, savings, paired_checks, mode)
+    row_sliced_total = sum(1 for r in all_recs if r.get("row_sliced"))
+    catches = _build_honest_catches(
+        plan, summary, unbiased, savings, paired_checks, mode, row_sliced_tensors=row_sliced_total
+    )
     net_bytes = client.tracker.get() if client else 0
 
     _emit(progress_cb, stage="done", message="Scan complete", pct=100, bytes_downloaded=net_bytes)
@@ -1036,6 +1272,8 @@ def scan_target(
         "intermediate_size": plan.intermediate_size,
         "layers_total": len(all_layers),
         "layers_scanned": len(per_layer),
+        "row_sliced_tensors": row_sliced_total,
+        "partial_row_sampling": bool(row_sliced_total),
         "escalated_layers": escalated_layers,
         "rms_thresh": rms_thresh,
         "network_bytes_downloaded": net_bytes,

@@ -5,15 +5,20 @@ Supports:
   - --dry-run: exact per-layer surviving widths, GiB saved, and uniform vs ragged gap
                without writing a single byte.
   - --layout uniform: trims every expert/layer to ceil_mult(max_alive, align),
-                      updates config.json, writes clean drop-in HF .safetensors
-                      + model.safetensors.index.json + SHA-256 weight_xray_prune_receipt.json.
+                      updates config.json, writes HF-loadable .safetensors + index
+                      + SHA-256 weight_xray_prune_receipt.json, and copies auxiliary
+                      files (tokenizer, generation config, custom code) unchanged.
   - --layout ragged: compacts each expert independently to ceil_mult(alive_e, align),
                      writes packed tensors + weight_xray_ragged_manifest.json
                      (offsets, widths, alive_indices) retaining 97-99% of theoretical savings.
+                     Ragged output is a custom packed layout and is not directly
+                     loadable by stock Hugging Face Transformers.
 
-Safety guardrails:
-  - Refuses packed MXFP4/NVFP4 (U8/I8) column-major pruning unless --allow-reblock is passed.
-  - Refuses --mode near-zero without paired up_proj/w1 verification unless --skip-paired-check is passed.
+ Safety guardrails:
+   - Refuses packed MXFP4/NVFP4 (U8/I8) column-major pruning unless --allow-reblock is passed.
+   - Refuses FP8-quantized weights (F8_E4M3/F8_E5M2) whose block scales would go stale.
+   - Refuses --mode near-zero without paired up_proj/w1 verification unless --skip-paired-check is passed.
+  - Refuses an --out path equal to, inside of, or a parent of the source model directory.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import shutil
 from typing import Any
 
 import numpy as np
@@ -216,6 +222,16 @@ def prune_model(
         raise ValueError(f"Alignment must be >= 1, got {align}")
     fmt_guard = validate_format_alignment(target_format, align)
 
+    src_res = Path(local_dir).resolve()
+    out_res = Path(out_dir).resolve()
+    if not dry_run:
+        if out_res == src_res:
+            raise ValueError("--out must not be the same directory as the source model directory")
+        if src_res in out_res.parents:
+            raise ValueError("--out must not be inside the source model directory")
+        if out_res in src_res.parents:
+            raise ValueError("--out must not be a parent directory of the source model directory")
+
     root, wm, cfg = load_local_safetensors_index(local_dir)
     plan = detect_model_plan(wm, cfg)
     if plan.kind == "unknown" or not plan.layer_ids:
@@ -270,6 +286,11 @@ def prune_model(
 
     if sample_key is not None:
         sample_dt = get_dtype(sample_key)
+        if sample_dt in ("F8_E4M3", "F8_E5M2"):
+            raise ValueError(
+                "Refusing to prune FP8-quantized weights: sibling block scales would become stale. "
+                "Prune source BF16/F16/F32 weights before quantizing."
+            )
         if sample_dt in ("U8", "I8"):
             if not allow_reblock:
                 raise ValueError(
@@ -889,9 +910,16 @@ def prune_model(
         "uniform_vs_ragged_gap_pct": round(gap_pct, 2),
         "layers": layer_summaries,
         "files_written": [],
+        "copied_files": [],
     }
 
     if not dry_run:
+        if layout == "uniform" and len(set(uniform_widths_seen)) > 1:
+            raise ValueError(
+                "Uniform layout produced differing surviving widths across layers "
+                f"({sorted(set(uniform_widths_seen))}); a single config.json intermediate_size "
+                "cannot represent that. Use --layout ragged or align differently."
+            )
         out_path = Path(out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
 
@@ -935,7 +963,54 @@ def prune_model(
                 {"path": "weight_xray_ragged_manifest.json", "bytes": mf_path.stat().st_size, "sha256": _sha256_file(mf_path)}
             )
 
+        # Copy auxiliary files (tokenizer, generation config, custom code) unchanged.
+        generated = {
+            shard_name,
+            "model.safetensors.index.json",
+            "config.json",
+            "weight_xray_ragged_manifest.json",
+            "weight_xray_prune_receipt.json",
+        }
+        skip_suffixes = (
+            ".safetensors",
+            ".safetensors.index.json",
+            ".bin",
+            ".pt",
+            ".pth",
+            ".ckpt",
+            ".gguf",
+            ".msgpack",
+            ".h5",
+            ".onnx",
+        )
+        copied_files: list[dict[str, Any]] = []
+        source_root = Path(root)
+        for src_file in sorted(source_root.rglob("*")):
+            if not src_file.is_file():
+                continue
+            rel = src_file.relative_to(source_root)
+            rel_posix = rel.as_posix()
+            name = rel.name
+            if rel_posix in generated or name in (
+                "weight_xray_ragged_manifest.json",
+                "weight_xray_prune_receipt.json",
+            ):
+                continue
+            if name.lower().endswith(skip_suffixes):
+                continue
+            dest = out_path / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dest)
+            copied_files.append(
+                {
+                    "path": rel_posix,
+                    "bytes": dest.stat().st_size,
+                    "sha256": _sha256_file(dest),
+                }
+            )
+
         receipt["files_written"] = files_written
+        receipt["copied_files"] = copied_files
         receipt_path = out_path / "weight_xray_prune_receipt.json"
         receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
