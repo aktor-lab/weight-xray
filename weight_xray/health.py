@@ -292,17 +292,20 @@ def inspect_raw_corruption(
             zero_scale_blocks = int(np.count_nonzero(sc == 0x00))
             nonfinite_scale_blocks = int(np.count_nonzero(sc == 0xFF))
         elif scale_dtype == "F32":
-            sc_f = np.frombuffer(scale_raw, dtype=np.float32)
+            sn = (len(scale_raw) // 4) * 4
+            sc_f = np.frombuffer(scale_raw[:sn], dtype=np.float32)
             total_scale_blocks = int(sc_f.size)
             zero_scale_blocks = int(np.count_nonzero(sc_f == 0.0))
             nonfinite_scale_blocks = int(np.count_nonzero(~np.isfinite(sc_f)))
         elif scale_dtype == "BF16":
-            sc_f = bf16_u16_to_f32(np.frombuffer(scale_raw, dtype=np.uint16))
+            sn = (len(scale_raw) // 2) * 2
+            sc_f = bf16_u16_to_f32(np.frombuffer(scale_raw[:sn], dtype=np.uint16))
             total_scale_blocks = int(sc_f.size)
             zero_scale_blocks = int(np.count_nonzero(sc_f == 0.0))
             nonfinite_scale_blocks = int(np.count_nonzero(~np.isfinite(sc_f)))
         elif scale_dtype == "F16":
-            sc_f = np.frombuffer(scale_raw, dtype=np.float16).astype(np.float32)
+            sn = (len(scale_raw) // 2) * 2
+            sc_f = np.frombuffer(scale_raw[:sn], dtype=np.float16).astype(np.float32)
             total_scale_blocks = int(sc_f.size)
             zero_scale_blocks = int(np.count_nonzero(sc_f == 0.0))
             nonfinite_scale_blocks = int(np.count_nonzero(~np.isfinite(sc_f)))

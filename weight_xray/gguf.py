@@ -557,6 +557,7 @@ def decode_gguf_blocks(raw: bytes, ggml_type: str) -> dict[str, Any]:
         return _pack_block_stats(ggml_type, n_blk, elems_per_blk, z_elem, d_zero, zero_blk, blk_rms, vals)
 
     # MXFP4: [e: u8 (1B UE8M0), qs: u8 (16B E2M1)]
+    # ggml block_mxfp4 stores low nibbles in elements 0..15 and high nibbles in 16..31.
     e = buf[:, 0].astype(np.int32)
     qs = buf[:, 1:17]
     d_zero = e == 0
@@ -564,8 +565,8 @@ def decode_gguf_blocks(raw: bytes, ggml_type: str) -> dict[str, Any]:
     lo = E2M1_LUT[qs & 0x0F]
     hi = E2M1_LUT[qs >> 4]
     vals = np.empty((n_blk, 32), dtype=np.float32)
-    vals[:, 0::2] = lo
-    vals[:, 1::2] = hi
+    vals[:, 0:16] = lo
+    vals[:, 16:32] = hi
     vals *= scale[:, None]
     # Also catch raw zero nibbles regardless of scale
     z_nib = ((qs & 0x07) == 0).sum() + (((qs >> 4) & 0x07) == 0).sum()
@@ -738,16 +739,18 @@ def decode_gguf_to_f32(raw: bytes, ggml_type: str) -> tuple[np.ndarray, dict[str
         return vals.reshape(-1), {"total_blocks": n_blk, "zero_scale_blocks": zs, "nonfinite_scale_blocks": nf}
 
     # MXFP4: [e: u8 (1B UE8M0), qs: u8 (16B E2M1)]
+    # ggml block_mxfp4 stores low nibbles in elements 0..15 and high nibbles in 16..31.
     e = buf[:, 0]
     qs = buf[:, 1:17]
     nf = int(np.count_nonzero(e == 0xFF))
     zs = int(np.count_nonzero(e == 0x00))
-    scale = np.where(e == 0xFF, np.float32(np.nan), np.ldexp(np.float32(1.0), e.astype(np.int32) - 127).astype(np.float32))
+    safe_exp = np.where(e == 0xFF, 0, e.astype(np.int32) - 127)
+    scale = np.where(e == 0xFF, np.float32(np.nan), np.ldexp(np.float32(1.0), safe_exp).astype(np.float32))
     lo = E2M1_LUT[qs & 0x0F]
     hi = E2M1_LUT[qs >> 4]
     vals = np.empty((n_blk, 32), dtype=np.float32)
-    vals[:, 0::2] = lo
-    vals[:, 1::2] = hi
+    vals[:, 0:16] = lo
+    vals[:, 16:32] = hi
     vals *= scale[:, None]
     return vals.reshape(-1), {"total_blocks": n_blk, "zero_scale_blocks": zs, "nonfinite_scale_blocks": nf}
 

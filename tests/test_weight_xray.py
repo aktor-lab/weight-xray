@@ -669,3 +669,127 @@ def test_p1_safety_caps_and_path_traversal(tmp_path: Path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_gguf_mxfp4_split_half_nibble_order():
+    from weight_xray.formats import E2M1_LUT
+    from weight_xray.gguf import decode_gguf_blocks, decode_gguf_to_f32
+
+    # Craft 1 MXFP4 block (17B): e=127 (scale=1.0), 16 bytes where low nibbles are
+    # positive E2M1 codes [1..7] and high nibbles are negative E2M1 codes [9..15].
+    lo_nibs = np.array([(j % 7) + 1 for j in range(16)], dtype=np.uint8)
+    hi_nibs = np.array([(j % 7) + 9 for j in range(16)], dtype=np.uint8)
+    qs = lo_nibs | (hi_nibs << 4)
+    blk_normal = bytes([127]) + qs.tobytes()
+
+    vals, meta = decode_gguf_to_f32(blk_normal, "MXFP4")
+    assert vals.shape == (32,)
+    assert meta == {"total_blocks": 1, "zero_scale_blocks": 0, "nonfinite_scale_blocks": 0}
+    # ggml split-half order: elements 0..15 come from low nibbles, 16..31 from high nibbles
+    assert np.array_equal(vals[0:16], E2M1_LUT[lo_nibs])
+    assert np.array_equal(vals[16:32], E2M1_LUT[hi_nibs])
+    assert np.all(vals[0:16] > 0.0)
+    assert np.all(vals[16:32] < 0.0)
+
+    # Also verify UE8M0 0x80 (scale=2.0) alive, 0x00 zero-scale, 0xFF NaN-scale
+    blk_alive2 = bytes([0x80]) + qs.tobytes()
+    vals2, meta2 = decode_gguf_to_f32(blk_alive2, "MXFP4")
+    assert meta2 == {"total_blocks": 1, "zero_scale_blocks": 0, "nonfinite_scale_blocks": 0}
+    assert np.allclose(vals2[0:16], E2M1_LUT[lo_nibs] * 2.0)
+    assert np.allclose(vals2[16:32], E2M1_LUT[hi_nibs] * 2.0)
+
+    blk_zero = bytes([0x00]) + qs.tobytes()
+    blk_nan = bytes([0xFF]) + qs.tobytes()
+    vals_zn, meta_zn = decode_gguf_to_f32(blk_zero + blk_nan, "MXFP4")
+    assert meta_zn == {"total_blocks": 2, "zero_scale_blocks": 1, "nonfinite_scale_blocks": 1}
+    assert np.all(np.isnan(vals_zn[32:64]))
+
+    st = decode_gguf_blocks(blk_normal, "MXFP4")
+    assert st["total_blocks"] == 1
+    assert st["zero_scale_blocks"] == 0
+    assert st["rms"] == pytest.approx(float(np.sqrt(np.mean(vals * vals))), rel=1e-5)
+
+
+def test_dot_matrix_trace_ring_and_dynamic_version_footer(tmp_path: Path):
+    from weight_xray import __version__
+    from weight_xray.dot_matrix import (
+        FOOTER_TEXT,
+        TRACE_THRESHOLD,
+        _build_grid_cells,
+        render_dot_matrix_png,
+        render_dot_matrix_svg,
+    )
+
+    assert f"weight-xray v{__version__}" in FOOTER_TEXT
+    assert "v0.2" not in FOOTER_TEXT
+
+    rep = {
+        "target": "org/trace-scale-demo",
+        "status": "ok",
+        "format": "mxfp4",
+        "arch_family": "mixtral",
+        "layers_scanned": 4,
+        "layers_total": 4,
+        "network_mb_downloaded": 12.34,
+        "summary": {"zero_elem_pct": 11.2},
+        "unbiased": {"effective_dead_neuron_pct": 4.28, "near_zero_rms_pct": None},
+        "per_layer": [
+            {"layer": 0, "dead_neuron_pct": 0.0, "effective_dead_neuron_pct": 0.0, "zero_elem_pct": 9.41},
+            {"layer": 1, "dead_neuron_pct": 0.02, "effective_dead_neuron_pct": 0.02, "zero_elem_pct": 9.5},
+            {"layer": 2, "dead_neuron_pct": 3.125, "effective_dead_neuron_pct": 3.125, "zero_elem_pct": 12.0},
+            {"layer": 3, "dead_neuron_pct": 14.0, "effective_dead_neuron_pct": 14.0, "zero_elem_pct": 24.0},
+        ],
+    }
+    grid, labels, _ = _build_grid_cells(rep)
+    assert labels == ["L00", "L01", "L02", "L03"]
+    # L00: 0% -> all dark live
+    assert all(v == 0.0 for v in grid[0])
+    # L01: 0.02% -> strictly 1 trace ring cell (< TRACE_THRESHOLD), zero solid cells
+    assert 0.0 < grid[1][0] < TRACE_THRESHOLD
+    assert all(v == 0.0 for v in grid[1][1:])
+    # L02: 3.125% -> 1 solid orange dot (>= TRACE_THRESHOLD)
+    assert grid[2][0] >= TRACE_THRESHOLD
+    assert all(v == 0.0 for v in grid[2][1:])
+    # L03: 14% -> round(0.14 * 16) = 2 solid orange dots
+    assert sum(1 for v in grid[3] if v >= TRACE_THRESHOLD) == 2
+
+    svg = render_dot_matrix_svg(rep)
+    assert f"weight-xray v{__version__}" in svg
+    assert "solid = ~6.25%" in svg
+    assert "ring = trace &lt;3%" in svg
+    assert "dark = live" in svg
+    assert 'fill="#FFFFFF" stroke="#FF4D00"' in svg
+    assert "\u2014" not in svg and "\u2013" not in svg
+
+    png_path = tmp_path / "dot_preview.png"
+    assert render_dot_matrix_png(rep, png_path) is True
+    assert png_path.exists() and png_path.stat().st_size > 1000
+
+
+def test_audit_cli_stdout_summary_and_quiet(tmp_path: Path, capsys):
+    from weight_xray.cli import main as cli_main
+
+    src = tmp_path / "audit_cli_src"
+    _make_synthetic_moe(src, dtype="BF16")
+
+    # Default verbose terminal summary
+    out_v = tmp_path / "audit_out_verbose"
+    assert cli_main(["audit", str(src), "--out", str(out_v), "--mode", "quick"]) == 0
+    stdout_v = capsys.readouterr().out
+    lines_v = [ln for ln in stdout_v.splitlines() if ln.strip()]
+    assert len(lines_v) >= 6
+    assert "weight-xray audit [OK]" in lines_v[0]
+    assert "exact dead" in stdout_v and "eff. dead" in stdout_v and "-0 share" in stdout_v
+    assert "worst layers" in stdout_v
+    assert "down_proj only" in stdout_v
+    assert "REPORT.md" in stdout_v and "summary.json" in stdout_v and "report.html" in stdout_v
+    assert "\u2014" not in stdout_v and "\u2013" not in stdout_v
+
+    # --quiet restores compact 1-line output
+    out_q = tmp_path / "audit_out_quiet"
+    assert cli_main(["audit", str(src), "--out", str(out_q), "--mode", "quick", "--quiet"]) == 0
+    stdout_q = capsys.readouterr().out
+    lines_q = [ln for ln in stdout_q.splitlines() if ln.strip()]
+    assert len(lines_q) == 1
+    assert lines_q[0].startswith("weight-xray audit [OK]")
+    assert "dead=" in lines_q[0] and "png=" in lines_q[0]

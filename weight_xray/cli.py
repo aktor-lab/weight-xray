@@ -155,6 +155,144 @@ def _render_audit_markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _format_health_stdout(rep: dict[str, Any], out_dir: Path) -> str:
+    """Format a crisp, Polar-clean plain-text terminal summary for `weight-xray health`."""
+    overall = str(rep.get("overall_status", "SKIP"))
+    target = str(rep.get("target", "unknown"))
+    status = str(rep.get("status", "ok"))
+    fmt = str(rep.get("format", "unknown"))
+    arch = str(rep.get("arch_family", "unknown"))
+    mode = str(rep.get("mode", "quick"))
+    net_mb = float(rep.get("network_mb_downloaded", 0.0))
+    elapsed = float(rep.get("elapsed_sec", 0.0))
+
+    lines: list[str] = [f"weight-xray health [{overall}] {target}"]
+    if status != "ok":
+        lines.append(f"  status:  {status} | format: {fmt} | {net_mb:.2f} MB in {elapsed:.2f}s")
+        if rep.get("error"):
+            lines.append(f"  note:    {rep['error']}")
+        lines.append(f"  saved:   {out_dir / 'HEALTH_REPORT.md'}, {out_dir / 'health_summary.json'}")
+        return "\n".join(lines)
+
+    lines.append(f"  format:  {fmt} ({arch}) | mode: {mode} | {net_mb:.2f} MB in {elapsed:.2f}s")
+    checks = rep.get("checks") or {}
+    check_order = (
+        "outliers",
+        "moe_routers",
+        "quant_corruption",
+        "norm_gammas",
+        "effective_rank",
+        "aux_modules",
+        "vram_fit",
+    )
+    for name in check_order:
+        chk = checks.get(name) or {}
+        st = str(chk.get("status", "SKIP"))
+        reason = str(chk.get("reason", "")).strip()
+        if len(reason) > 120:
+            reason = reason[:117] + "..."
+        lines.append(f"  [{st:4s}] {name:16s} {reason}")
+
+    vf_m = (checks.get("vram_fit") or {}).get("metrics") or {}
+    w_gib = vf_m.get("weight_gib")
+    if vf_m.get("kv_estimated"):
+        min_card = vf_m.get("min_card_128k_fp8_gb")
+        kv_fp8 = ((vf_m.get("kv_cache_gib") or {}).get("fp8") or {}).get("128k", 0.0)
+        ov = float(vf_m.get("runtime_overhead_gib", 0.0))
+        if min_card is not None:
+            cd = (vf_m.get("cards") or {}).get(f"{min_card}GB") or {}
+            hr = cd.get("headroom_128k_fp8_gib")
+            hr_txt = f" (headroom {hr:+.2f} GiB)" if hr is not None else ""
+            fit_str = (
+                f"{min_card}GB (weights {float(w_gib):.2f} GiB + 128K FP8 KV {float(kv_fp8):.2f} GiB "
+                f"+ {ov:.2f} GiB overhead){hr_txt}"
+            )
+        else:
+            need = float(w_gib or 0.0) + float(kv_fp8) + ov
+            fit_str = (
+                f"multi-GPU (>128GB; needs {need:.2f} GiB = {float(w_gib or 0.0):.2f} GiB weights "
+                f"+ {float(kv_fp8):.2f} GiB 128K FP8 KV + {ov:.2f} GiB overhead)"
+            )
+    elif w_gib is not None and float(w_gib) > 0:
+        fit_str = f"weights {float(w_gib):.2f} GiB (128K FP8 KV geometry unavailable)"
+    else:
+        fit_str = "unavailable"
+    lines.append(f"  fit:     min card @ 128K FP8 KV: {fit_str}")
+    lines.append(f"  saved:   {out_dir / 'HEALTH_REPORT.md'}, {out_dir / 'health_summary.json'}")
+    return "\n".join(lines)
+
+
+def _format_audit_stdout(summary: dict[str, Any], out_dir: Path, png_ok: bool) -> str:
+    """Format a crisp, Polar-clean plain-text terminal summary for `weight-xray audit`."""
+    status = str(summary.get("status", "ok"))
+    target = str(summary.get("target", "unknown"))
+    fmt = str(summary.get("format", "unknown"))
+    wdt = str(summary.get("weight_dtype", "unknown"))
+    arch = str(summary.get("arch_family", "unknown"))
+    kind = str(summary.get("kind", "unknown"))
+    mode = str(summary.get("mode", "quick"))
+    cov = str(summary.get("coverage", "sampled"))
+    l_scan = int(summary.get("layers_scanned", 0))
+    l_tot = int(summary.get("layers_total", 0))
+    net_mb = float(summary.get("network_mb_downloaded", 0.0))
+    elapsed = float(summary.get("elapsed_sec", 0.0))
+
+    dot_name = "dot_matrix.png" if png_ok else "dot_matrix.svg"
+    saved_line = (
+        f"  saved:   {out_dir / 'REPORT.md'}, {out_dir / 'summary.json'}, "
+        f"{out_dir / dot_name}, {out_dir / 'report.html'}"
+    )
+
+    lines: list[str] = [f"weight-xray audit [{status.upper()}] {target}"]
+    if status != "ok":
+        lines.append(f"  status:  {status} | format: {fmt} | layers: {l_scan}/{l_tot}")
+        if summary.get("error"):
+            lines.append(f"  note:    {summary['error']}")
+        lines.append(saved_line)
+        return "\n".join(lines)
+
+    nz_val = summary.get("near_zero_pct")
+    nz_str = f"{float(nz_val):.4f}%" if nz_val is not None else "n/a"
+    lines.append(
+        f"  format:  {fmt} ({wdt}, {arch}/{kind}) | layers: {l_scan}/{l_tot} ({mode}/{cov}) | "
+        f"{net_mb:.2f} MB in {elapsed:.2f}s"
+    )
+    lines.append(
+        f"  metrics: exact dead {float(summary.get('exact_dead_pct', 0.0)):.4f}% | "
+        f"eff. dead {float(summary.get('effective_dead_pct', 0.0)):.4f}% | "
+        f"near-zero {nz_str} | zero-elem {float(summary.get('zero_elem_pct', 0.0)):.4f}% "
+        f"(-0 share {float(summary.get('neg_zero_share_pct', 0.0)):.1f}%)"
+    )
+
+    worst = (summary.get("worst_layers") or [])[:5]
+    if worst:
+        lines.append(f"  worst layers (top {len(worst)}):")
+        for lyr in worst:
+            lnz = f"{float(lyr['near_zero_pct']):.2f}%" if lyr.get("near_zero_pct") is not None else "n/a"
+            lines.append(
+                f"    L{int(lyr['layer']):02d}  dead {float(lyr.get('dead_neuron_pct') or 0.0):6.2f}% | "
+                f"eff {float(lyr.get('effective_dead_neuron_pct') or 0.0):6.2f}% | "
+                f"nz {lnz:>7s} | zero-elem {float(lyr.get('zero_elem_pct') or 0.0):6.2f}%"
+            )
+
+    pr = summary.get("pruning_estimate") or {}
+    scope_tag = "down_proj only, extrapolated" if pr.get("extrapolated") else "down_proj only, exact"
+    lines.append(
+        f"  prune:   ragged-128 {float(pr.get('ragged_128_gib', 0.0)):.4f} GiB | "
+        f"uniform-128 {float(pr.get('uniform_128_gib', 0.0)):.4f} GiB ({scope_tag})"
+    )
+
+    catches = summary.get("honest_catches") or []
+    if catches:
+        top_catch = str(catches[0]).strip()
+        if len(top_catch) > 140:
+            top_catch = top_catch[:137] + "..."
+        lines.append(f"  catch:   {top_catch}")
+
+    lines.append(saved_line)
+    return "\n".join(lines)
+
+
 def _cmd_health(args: argparse.Namespace) -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -168,14 +306,17 @@ def _cmd_health(args: argparse.Namespace) -> int:
     (out_dir / "health_summary.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
     (out_dir / "HEALTH_REPORT.md").write_text(render_health_markdown(rep), encoding="utf-8")
 
-    chk_str = " ".join(
-        f"{k}={v['status']}" for k, v in (rep.get("checks") or {}).items()
-    )
-    print(
-        f"weight-xray health [{rep['overall_status']}] {args.target} -> {out_dir} "
-        f"(status={rep['status']}, format={rep['format']}, {chk_str}, "
-        f"net={rep['network_mb_downloaded']:.2f}MB, {rep['elapsed_sec']:.2f}s)"
-    )
+    if getattr(args, "quiet", False):
+        chk_str = " ".join(
+            f"{k}={v['status']}" for k, v in (rep.get("checks") or {}).items()
+        )
+        print(
+            f"weight-xray health [{rep['overall_status']}] {args.target} -> {out_dir} "
+            f"(status={rep['status']}, format={rep['format']}, {chk_str}, "
+            f"net={rep['network_mb_downloaded']:.2f}MB, {rep['elapsed_sec']:.2f}s)"
+        )
+    else:
+        print(_format_health_stdout(rep, out_dir))
     return 0
 
 
@@ -259,12 +400,15 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     (out_dir / "dot_matrix.svg").write_text(render_dot_matrix_svg(rep), encoding="utf-8")
     png_ok = render_dot_matrix_png(rep, out_dir / "dot_matrix.png")
 
-    print(
-        f"weight-xray audit [{status.upper()}] {args.target} -> {out_dir} "
-        f"(format={summary['format']}, dead={summary['effective_dead_pct']:.4f}%, "
-        f"nz={summary['near_zero_pct'] if summary['near_zero_pct'] is not None else 'n/a'}, "
-        f"png={'yes' if png_ok else 'no'})"
-    )
+    if getattr(args, "quiet", False):
+        print(
+            f"weight-xray audit [{status.upper()}] {args.target} -> {out_dir} "
+            f"(format={summary['format']}, dead={summary['effective_dead_pct']:.4f}%, "
+            f"nz={summary['near_zero_pct'] if summary['near_zero_pct'] is not None else 'n/a'}, "
+            f"png={'yes' if png_ok else 'no'})"
+        )
+    else:
+        print(_format_audit_stdout(summary, out_dir, png_ok))
     return 0
 
 
@@ -432,6 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_health.add_argument("--max-gb", type=float, default=0.5)
     sp_health.add_argument("--workers", type=int, default=8)
     sp_health.add_argument("--revision", default="main", help="HF repo branch/tag")
+    sp_health.add_argument("-q", "--quiet", action="store_true", help="Compact 1-line stdout summary for scripts/CI")
     sp_health.set_defaults(func=_cmd_health)
 
     sp_audit = sub.add_parser("audit", help="1-command audit emitting summary.json, REPORT.md, report.html, dot_matrix.svg/.png")
@@ -443,6 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_audit.add_argument("--max-gb", type=float, default=0.5)
     sp_audit.add_argument("--workers", type=int, default=8)
     sp_audit.add_argument("--revision", default="main", help="HF repo branch/tag (e.g. EXL3 quant branches)")
+    sp_audit.add_argument("-q", "--quiet", action="store_true", help="Compact 1-line stdout summary for scripts/CI")
     sp_audit.set_defaults(func=_cmd_audit)
 
     sp_doc = sub.add_parser("doctor", help="Check Python, optional Pillow/torch/safetensors, and HF_TOKEN presence")

@@ -489,3 +489,60 @@ def test_gguf_health_end_to_end(tmp_path: Path):
     assert rep["checks"]["vram_fit"]["status"] == "PASS"
     assert rep["checks"]["vram_fit"]["metrics"]["kv_estimated"] is True
     assert rep["overall_status"] == "PASS"
+
+
+def test_inspect_raw_corruption_truncated_scale_raw_guards():
+    raw_u8 = bytes([0x11] * 16)
+
+    # F32 scale_raw: 1 valid float32 (0.0) + 3 trailing truncated bytes -> 1 zero block, no ValueError
+    sc_f32 = struct.pack("<f", 0.0) + b"\xaa\xbb\xcc"
+    res_f32 = inspect_raw_corruption(raw_u8, "U8", (1, 16), scale_raw=sc_f32, scale_dtype="F32")
+    assert res_f32["total_scale_blocks"] == 1
+    assert res_f32["zero_scale_blocks"] == 1
+    assert res_f32["nonfinite_scale_blocks"] == 0
+
+    # F32 scale_raw < 4 bytes -> 0 blocks, no ValueError
+    res_f32_short = inspect_raw_corruption(raw_u8, "U8", (1, 16), scale_raw=b"\x00\x01\x02", scale_dtype="F32")
+    assert res_f32_short["total_scale_blocks"] == 0
+
+    # BF16 scale_raw: 1 valid NaN (0x7FC0) + 1 trailing byte -> 1 nonfinite block, no ValueError
+    sc_bf16 = struct.pack("<H", 0x7FC0) + b"\xff"
+    res_bf16 = inspect_raw_corruption(raw_u8, "U8", (1, 16), scale_raw=sc_bf16, scale_dtype="BF16")
+    assert res_bf16["total_scale_blocks"] == 1
+    assert res_bf16["nonfinite_scale_blocks"] == 1
+
+    # F16 scale_raw: 1 valid 0.0 + 1 valid +Inf (0x7C00) + 1 trailing byte -> 2 blocks, 1 zero, 1 nonfinite
+    sc_f16 = struct.pack("<HH", 0x0000, 0x7C00) + b"\x42"
+    res_f16 = inspect_raw_corruption(raw_u8, "U8", (1, 16), scale_raw=sc_f16, scale_dtype="F16")
+    assert res_f16["total_scale_blocks"] == 2
+    assert res_f16["zero_scale_blocks"] == 1
+    assert res_f16["nonfinite_scale_blocks"] == 1
+
+
+def test_health_cli_stdout_summary_and_quiet(tmp_path: Path, capsys):
+    ok_dir = tmp_path / "healthy_cli_moe"
+    _make_healthy_moe_checkpoint(ok_dir, include_aux=True)
+
+    # Default multi-line human-readable terminal summary
+    out_v = tmp_path / "health_verbose"
+    rc = cli_main(["health", str(ok_dir), "--out", str(out_v), "--mode", "quick", "--max-gb", "0.5"])
+    assert rc == 0
+    stdout_v = capsys.readouterr().out
+    lines_v = [ln for ln in stdout_v.splitlines() if ln.strip()]
+    assert 8 <= len(lines_v) <= 15
+    assert lines_v[0].startswith("weight-xray health [PASS]")
+    for chk in ("outliers", "moe_routers", "quant_corruption", "norm_gammas", "effective_rank", "aux_modules", "vram_fit"):
+        assert chk in stdout_v
+    assert "min card @ 128K FP8 KV:" in stdout_v
+    assert "HEALTH_REPORT.md" in stdout_v and "health_summary.json" in stdout_v
+    assert "\u2014" not in stdout_v and "\u2013" not in stdout_v
+
+    # --quiet restores compact 1-line status output
+    out_q = tmp_path / "health_quiet"
+    rc_q = cli_main(["health", str(ok_dir), "--out", str(out_q), "--mode", "quick", "--max-gb", "0.5", "--quiet"])
+    assert rc_q == 0
+    stdout_q = capsys.readouterr().out
+    lines_q = [ln for ln in stdout_q.splitlines() if ln.strip()]
+    assert len(lines_q) == 1
+    assert lines_q[0].startswith("weight-xray health [PASS]")
+    assert "outliers=PASS" in lines_q[0] and "vram_fit=PASS" in lines_q[0]

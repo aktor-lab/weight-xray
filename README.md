@@ -1,6 +1,6 @@
 ![weight-xray](assets/social-preview.png)
 
-# weight-xray v0.3
+# weight-xray v0.3.1
 
 **Deterministic 7-scan forensic health suite, dead-weight scanner, and lossless pruner for open-weight LLMs without downloading full shards.** Every number with a receipt.
 
@@ -27,7 +27,7 @@ uvx --with pillow --from git+https://github.com/aktor-lab/weight-xray weight-xra
 pip install "weight-xray[viz] @ git+https://github.com/aktor-lab/weight-xray.git"
 ```
 
-Then run your first check (streams `< 30 MB`, saves `REPORT.md`, `summary.json`, interactive `report.html`, and `dot_matrix.png` inside `./audit-out`, or runs the 7-scan v0.3 health suite into `./health-out`):
+Then run your first check. On `NemoChonk-Nano-95B-A7B-Preview`, `audit` streams `< 30 MB` and saves `REPORT.md`, `summary.json`, interactive `report.html`, and `dot_matrix.png` into `./audit-out`, while the 7-scan `health` suite streams `~100 MB` into `./health-out`. Both print a readable summary directly to stdout (pass `--quiet` for a compact 1-line format in scripts/CI):
 
 ```bash
 weight-xray doctor
@@ -65,7 +65,7 @@ weight-xray ui --port 8765
 
 Every figure below was produced using the same bit-exact `+0.0`/`-0.0` detection, HTTP Range slicing, and layer-weighted unbiased aggregation implemented in `weight-xray`.
 
-In a **3-year Mistral chronological audit** across 25 public repositories (2.12 GB total streamed across 1T, 675B, and 422B MoEs plus GGUF, EXL3, and FITQ quants), **every flagship release from `Mixtral-8x7B` (Dec 2023) through `Mistral-Large-4-1T-A52B` (Oct 2026) measured `0.0000%` dead neurons**, before dead-weight collapse appeared in the Dec 2026 NemoChonk Preview wave. Credit to **`@adamheimann`** for independently spotting the `NemoChonk-Flash` collapse.
+In a **3-year Mistral chronological audit** across 25 public repositories (2.12 GB total streamed in the initial Wave 1 sweep; 2.20 GB decimal / 2.05 GiB binary in the live re-run across 1T, 675B, and 422B MoEs plus GGUF, EXL3, and FITQ quants), **every flagship release from `Mixtral-8x7B` (Dec 2023) through `Mistral-Large-4-1T-A52B` (Oct 2026) measured `0.0000%` dead neurons**, before dead-weight collapse appeared in the Dec 2026 NemoChonk Preview wave. Credit to **`@adamheimann`** for independently spotting the `NemoChonk-Flash` collapse.
 
 | Model | Format | Exact Dead % | Near-Zero % (`rms<1e-4`) | Peak Layer | Compactable / Notes |
 |---|---|---:|---:|---:|---|
@@ -120,8 +120,8 @@ Dogfooding with `Qwen4-35B-A3B` immediately caught two real JSON-reporting frict
 | Command | Purpose |
 |---|---|
 | `weight-xray doctor` | Check Python, optional Pillow/torch/safetensors, and HF auth status |
-| `weight-xray health <target> --out <dir>` | 7-scan deterministic forensic health suite emitting `health_summary.json` and `HEALTH_REPORT.md` |
-| `weight-xray audit <target> --out <dir>` | 1-command dead-neuron audit emitting `summary.json`, `REPORT.md`, `report.html`, `dot_matrix.svg/.png` |
+| `weight-xray health <target> --out <dir>` | 7-scan deterministic forensic health suite printing a terminal summary (`--quiet` for 1 line) and saving `health_summary.json` and `HEALTH_REPORT.md` |
+| `weight-xray audit <target> --out <dir>` | 1-command dead-neuron audit printing a terminal summary (`--quiet` for 1 line) and saving `summary.json`, `REPORT.md`, `report.html`, `dot_matrix.svg/.png` |
 | `weight-xray scan <target>` | Scan HF repo (HTTP Range), local `.safetensors`, `.gguf`, `EXL3`, or `FITQ` |
 | `weight-xray prune <dir> --out <out>` | Lossless/near-lossless compaction (`uniform`/`ragged`, `--target-format`, `--dry-run`) |
 | `weight-xray verify <orig> <pruned>` | Parity check on Gaussian + heavy-tailed sparse Laplace inputs |

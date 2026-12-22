@@ -17,10 +17,15 @@ Pillow is strictly optional; PNG rendering returns False cleanly when Pillow is 
 from __future__ import annotations
 
 import html as html_mod
+import math
 from pathlib import Path
 from typing import Any
 
-FOOTER_TEXT = "Lasse (Maxrio9) & Niklas Lenz (Nipale-ai) | Aktor Lab | weight-xray v0.2"
+from . import __version__
+
+FOOTER_TEXT = f"Lasse (Maxrio9) & Niklas Lenz (Nipale-ai) | Aktor Lab | weight-xray v{__version__}"
+TRACE_THRESHOLD = 0.03125  # 3.125% = half of one 16-column solid dot (6.25%)
+LEGEND_TEXT = "solid = ~6.25% | ring = trace <3% | dark = live"
 
 
 def _layer_dead_ratio(layer: dict[str, Any]) -> tuple[float, str]:
@@ -32,9 +37,6 @@ def _layer_dead_ratio(layer: dict[str, Any]) -> tuple[float, str]:
         pct = float(nz.get("rms_lt_thresh_pct", nz.get("rms_lt_1e4_pct", 0.0)))
         if pct > 0:
             return min(1.0, pct / 100.0), "near-zero"
-    ze = float(layer.get("zero_elem_pct", 0.0))
-    if ze > 0:
-        return min(1.0, ze / 100.0), "zero-elem"
     return 0.0, "alive"
 
 
@@ -64,19 +66,29 @@ def _build_grid_cells(report: dict[str, Any], max_cols: int = 24, max_rows: int 
         if mk != "alive":
             metric_kind = mk
         if epcts and len(epcts) >= 2 and max(epcts) > 0:
-            cols = min(max_cols, len(epcts))
-            row: list[float] = []
-            for c in range(cols):
-                idx = int(round(c * (len(epcts) - 1) / max(1, cols - 1)))
-                row.append(min(1.0, max(0.0, float(epcts[idx]) / 100.0)))
+            if len(epcts) <= max_cols:
+                row = [min(1.0, max(0.0, float(v) / 100.0)) for v in epcts]
+            else:
+                cols = max_cols
+                row = []
+                n_ep = len(epcts)
+                for c in range(cols):
+                    lo_i = (c * n_ep) // cols
+                    hi_i = max(lo_i + 1, ((c + 1) * n_ep) // cols)
+                    chunk = [float(x) for x in epcts[lo_i:hi_i]]
+                    row.append(min(1.0, max(0.0, (sum(chunk) / len(chunk)) / 100.0)))
             grid.append(row)
         else:
-            # Represent layer ratio as a crisp dot lattice where exact fraction lights Signal Orange
+            # Represent layer ratio as a crisp 16-dot lattice:
+            # 0 -> all dark live; 0 < ratio < 3.125% -> 1 trace ring; >= 3.125% -> rounded solid dots
             cols = min(max_cols, 16)
-            lit = int(round(ratio * cols))
-            if ratio > 0.0 and lit == 0:
-                lit = 1
-            row = [max(0.25, ratio) if c < lit else 0.0 for c in range(cols)]
+            if ratio <= 0.0:
+                row = [0.0] * cols
+            elif ratio < TRACE_THRESHOLD:
+                row = [ratio] + [0.0] * (cols - 1)
+            else:
+                lit = max(1, min(cols, int(math.floor(ratio * cols + 0.5))))
+                row = [max(0.25, ratio) if c < lit else 0.0 for c in range(cols)]
             grid.append(row)
 
     # Pad rows to uniform width
@@ -129,15 +141,17 @@ def render_dot_matrix_svg(report: dict[str, Any], title: str | None = None) -> s
             cx = box_x + (c + 0.5) * dx
             cy = box_y + (r + 0.5) * dy
             val = grid[r][c]
-            # Volumetric base shadow dot
-            dots_svg.append(
-                f'<circle cx="{cx + 1.4:.1f}" cy="{cy + 2.0:.1f}" r="{base_r:.1f}" fill="#E4E6EC"/>'
-            )
             if status == "gated":
+                dots_svg.append(
+                    f'<circle cx="{cx + 1.4:.1f}" cy="{cy + 2.0:.1f}" r="{base_r:.1f}" fill="#E4E6EC"/>'
+                )
                 dots_svg.append(
                     f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{base_r * 0.85:.1f}" fill="#D1D3D9"/>'
                 )
-            elif val > 0.0:
+            elif val >= TRACE_THRESHOLD:
+                dots_svg.append(
+                    f'<circle cx="{cx + 1.4:.1f}" cy="{cy + 2.0:.1f}" r="{base_r:.1f}" fill="#E4E6EC"/>'
+                )
                 rr = base_r * (0.85 + 0.25 * min(1.0, val * 2.0))
                 # Soft orange glow halo for surgical emphasis
                 dots_svg.append(
@@ -150,7 +164,20 @@ def render_dot_matrix_svg(report: dict[str, Any], title: str | None = None) -> s
                 dots_svg.append(
                     f'<circle cx="{cx - rr * 0.28:.1f}" cy="{cy - rr * 0.28:.1f}" r="{max(1.2, rr * 0.22):.1f}" fill="#FFB394"/>'
                 )
+            elif val > 0.0:
+                # Trace dot (< 3.125%): distinct hollow Signal Orange ring
+                tr = base_r * 0.72
+                sw = max(1.8, base_r * 0.28)
+                dots_svg.append(
+                    f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{tr + 2.2:.1f}" fill="#FF4D00" fill-opacity="0.10"/>'
+                )
+                dots_svg.append(
+                    f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{tr:.1f}" fill="#FFFFFF" stroke="#FF4D00" stroke-width="{sw:.1f}"/>'
+                )
             else:
+                dots_svg.append(
+                    f'<circle cx="{cx + 1.4:.1f}" cy="{cy + 2.0:.1f}" r="{base_r:.1f}" fill="#E4E6EC"/>'
+                )
                 dots_svg.append(
                     f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{base_r * 0.86:.1f}" fill="#0A0A0C" fill-opacity="0.88"/>'
                 )
@@ -177,7 +204,15 @@ def render_dot_matrix_svg(report: dict[str, Any], title: str | None = None) -> s
 
   <line x1="64" y1="156" x2="1216" y2="156" stroke="#D1D3D9" stroke-width="1"/>
 
-  <text x="110" y="184" font-family="ui-monospace, monospace" font-size="11" letter-spacing="1" fill="#7A7E88">LAYERS x SAMPLED CELLS (ORANGE = DEAD / NEAR-ZERO, INK = ALIVE)</text>
+  <text x="110" y="182" font-family="ui-monospace, monospace" font-size="11" letter-spacing="1" fill="#7A7E88">LAYERS x SAMPLED CELLS</text>
+  <circle cx="332" cy="178" r="4.5" fill="#FF4D00"/>
+  <circle cx="482" cy="178" r="4.0" fill="#FFFFFF" stroke="#FF4D00" stroke-width="1.8"/>
+  <circle cx="642" cy="178" r="4.3" fill="#0A0A0C"/>
+  <text x="344" y="182" font-family="ui-monospace, monospace" font-size="11" fill="#7A7E88">solid = ~6.25%</text>
+  <text x="458" y="182" font-family="ui-monospace, monospace" font-size="11" fill="#B0B4BE">|</text>
+  <text x="494" y="182" font-family="ui-monospace, monospace" font-size="11" fill="#7A7E88">ring = trace &lt;3%</text>
+  <text x="618" y="182" font-family="ui-monospace, monospace" font-size="11" fill="#B0B4BE">|</text>
+  <text x="654" y="182" font-family="ui-monospace, monospace" font-size="11" fill="#7A7E88">dark = live</text>
   {''.join(dots_svg)}
 
   <rect x="920" y="198" width="296" height="390" rx="10" fill="#F4F4F6" stroke="#D1D3D9" stroke-width="1"/>
@@ -259,9 +294,23 @@ def render_dot_matrix_png(report: dict[str, Any], out_path: str | Path, title: s
     ze_pct = float(s.get("zero_elem_pct", 0.0))
 
     draw.text((84, 56), "WEIGHT-XRAY 2D VOLUMETRIC DOT MATRIX", fill=(74, 77, 85), font=f_eyebrow)
+    draw.rounded_rectangle([1032, 50, 1216, 74], radius=12, fill=(10, 10, 12))
+    draw.text((1062, 56), "POLAR STUDIO LIGHT", fill=(255, 255, 255), font=f_sm)
     draw.text((64, 86), target[:64], fill=(10, 10, 12), font=f_title)
     draw.text((64, 122), f"format={fmt} | arch={arch} | status={status}", fill=(74, 77, 85), font=f_sub)
     draw.line([(64, 156), (1216, 156)], fill=(209, 211, 217), width=1)
+
+    # Crisp lattice header and proportional dot legend
+    draw.text((110, 172), "LAYERS x SAMPLED CELLS", fill=(122, 126, 136), font=f_sm)
+    ly = 178
+    draw.ellipse([327, ly - 4.5, 336, ly + 4.5], fill=(255, 77, 0))
+    draw.text((342, 172), "solid = ~6.25%", fill=(122, 126, 136), font=f_sm)
+    draw.text((454, 172), "|", fill=(176, 180, 190), font=f_sm)
+    draw.ellipse([474, ly - 4.0, 482, ly + 4.0], fill=(255, 255, 255), outline=(255, 77, 0), width=2)
+    draw.text((488, 172), "ring = trace <3%", fill=(122, 126, 136), font=f_sm)
+    draw.text((614, 172), "|", fill=(176, 180, 190), font=f_sm)
+    draw.ellipse([634, ly - 4.3, 642.6, ly + 4.3], fill=(10, 10, 12))
+    draw.text((649, 172), "dark = live", fill=(122, 126, 136), font=f_sm)
 
     grid, row_labels, _ = _build_grid_cells(report)
     n_rows = len(grid)
@@ -278,16 +327,22 @@ def render_dot_matrix_png(report: dict[str, Any], out_path: str | Path, title: s
         for c in range(n_cols):
             cx = box_x + (c + 0.5) * dx
             val = grid[r][c]
-            draw.ellipse([cx + 1 - base_r, cy + 2 - base_r, cx + 1 + base_r, cy + 2 + base_r], fill=(228, 230, 236))
             if status == "gated":
+                draw.ellipse([cx + 1 - base_r, cy + 2 - base_r, cx + 1 + base_r, cy + 2 + base_r], fill=(228, 230, 236))
                 rr = base_r * 0.85
                 draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=(209, 211, 217))
-            elif val > 0.0:
+            elif val >= TRACE_THRESHOLD:
+                draw.ellipse([cx + 1 - base_r, cy + 2 - base_r, cx + 1 + base_r, cy + 2 + base_r], fill=(228, 230, 236))
                 rr = base_r * (0.85 + 0.25 * min(1.0, val * 2.0))
                 draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=(255, 77, 0))
                 hr = max(1.2, rr * 0.22)
                 draw.ellipse([cx - rr * 0.3 - hr, cy - rr * 0.3 - hr, cx - rr * 0.3 + hr, cy - rr * 0.3 + hr], fill=(255, 179, 148))
+            elif val > 0.0:
+                tr = base_r * 0.72
+                sw = max(2, int(round(base_r * 0.30)))
+                draw.ellipse([cx - tr, cy - tr, cx + tr, cy + tr], fill=(255, 255, 255), outline=(255, 77, 0), width=sw)
             else:
+                draw.ellipse([cx + 1 - base_r, cy + 2 - base_r, cx + 1 + base_r, cy + 2 + base_r], fill=(228, 230, 236))
                 rr = base_r * 0.86
                 draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=(10, 10, 12))
                 hr = max(1.0, rr * 0.2)
@@ -339,9 +394,8 @@ def render_timeline_dot_matrix_svg(entries: list[dict[str, Any]], title: str = "
         near = float(e.get("near_zero_pct", 0.0) or 0.0)
         fmt = str(e.get("format", "st"))
         val = max(eff, near) if status == "ok" else 0.0
-        lit = int(round((val / 100.0) * dots_cols))
-        if val > 0 and lit == 0:
-            lit = 1
+        is_trace = 0.0 < val < 2.5
+        lit = 0 if (val <= 0.0 or is_trace) else max(1, min(dots_cols, int(math.floor((val / 100.0) * dots_cols + 0.5))))
 
         rows_svg.append(
             f'<line x1="64" y1="{cy + row_h * 0.5:.1f}" x2="{w - 64}" y2="{cy + row_h * 0.5:.1f}" stroke="#ECEEF2" stroke-width="1"/>'
@@ -357,6 +411,8 @@ def render_timeline_dot_matrix_svg(entries: list[dict[str, Any]], title: str = "
             cx = grid_x + (c + 0.5) * dx
             if status != "ok":
                 rows_svg.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="5.5" fill="#D1D3D9"/>')
+            elif is_trace and c == 0:
+                rows_svg.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4.6" fill="#FFFFFF" stroke="#FF4D00" stroke-width="2.0"/>')
             elif c < lit:
                 rows_svg.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="8.0" fill="#FF4D00" fill-opacity="0.16"/>')
                 rows_svg.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="6.2" fill="#FF4D00"/>')
@@ -382,7 +438,7 @@ def render_timeline_dot_matrix_svg(entries: list[dict[str, Any]], title: str = "
   <rect x="64" y="54" width="10" height="10" fill="#FF4D00"/>
   <text x="84" y="64" font-family="ui-monospace, monospace" font-size="12" font-weight="600" letter-spacing="1.4" fill="#4A4D55">AKTOR LAB // CHRONOLOGICAL AUDIT TIMELINE</text>
   <text x="64" y="102" font-family="Inter, system-ui, sans-serif" font-size="26" font-weight="700" fill="#0A0A0C">{html_mod.escape(title)}</text>
-  <text x="64" y="128" font-family="ui-monospace, monospace" font-size="12" fill="#7A7E88">Orange = effective dead or near-zero %  |  Ink = alive  |  Gray = gated / unavailable  |  Zero full shards downloaded</text>
+  <text x="64" y="128" font-family="ui-monospace, monospace" font-size="12" fill="#7A7E88">Solid orange = ~5%  |  Ring = trace &lt;2.5%  |  Dark = live  |  Gray = gated / unavailable  |  Zero full shards downloaded</text>
   <line x1="64" y1="146" x2="{w - 64}" y2="146" stroke="#D1D3D9" stroke-width="1"/>
   {''.join(rows_svg)}
   <line x1="64" y1="{h - 58}" x2="{w - 64}" y2="{h - 58}" stroke="#D1D3D9" stroke-width="1"/>
@@ -425,7 +481,7 @@ def render_timeline_dot_matrix_png(
     draw.text((64, 78), title[:76], fill=(10, 10, 12), font=f_title)
     draw.text(
         (64, 118),
-        "Orange = dead / near-zero %  |  Ink = alive  |  Gray = gated / unavailable  |  Zero shards downloaded",
+        "Solid orange = ~5%  |  Ring = trace <2.5%  |  Dark = live  |  Gray = gated / unavailable  |  Zero shards downloaded",
         fill=(122, 126, 136),
         font=f_sm,
     )
@@ -439,9 +495,8 @@ def render_timeline_dot_matrix_png(
         near = float(e.get("near_zero_pct", 0.0) or 0.0)
         fmt = str(e.get("format", "st"))
         val = max(eff, near) if status == "ok" else 0.0
-        lit = int(round((val / 100.0) * dots_cols))
-        if val > 0 and lit == 0:
-            lit = 1
+        is_trace = 0.0 < val < 2.5
+        lit = 0 if (val <= 0.0 or is_trace) else max(1, min(dots_cols, int(math.floor((val / 100.0) * dots_cols + 0.5))))
 
         draw.line([(64, cy + row_h * 0.5), (w - 64, cy + row_h * 0.5)], fill=(236, 238, 242), width=1)
         draw.text((64, cy - 6), label, fill=(10, 10, 12), font=f_sm)
@@ -453,6 +508,8 @@ def render_timeline_dot_matrix_png(
             cx = grid_x + (c + 0.5) * dx
             if status != "ok":
                 draw.ellipse([cx - 5.5, cy - 5.5, cx + 5.5, cy + 5.5], fill=(209, 211, 217))
+            elif is_trace and c == 0:
+                draw.ellipse([cx - 4.6, cy - 4.6, cx + 4.6, cy + 4.6], fill=(255, 255, 255), outline=(255, 77, 0), width=2)
             elif c < lit:
                 draw.ellipse([cx - 6.2, cy - 6.2, cx + 6.2, cy + 6.2], fill=(255, 77, 0))
             else:
