@@ -18,7 +18,7 @@ Equal co-authors: Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), Aktor Lab.
    CUDA_VISIBLE_DEVICES="" uv run --with pillow weight-xray audit <org/repo_or_path> --out <out_dir> --mode quick --max-gb 0.5
    ```
    Outputs in `<out_dir>`:
-   - `summary.json` (read this first: `status`, `format`, `exact_dead_pct`, `effective_dead_pct`, `near_zero_pct`, `worst_layers`, `pruning_estimate`)
+   - `summary.json` (read this first: `status`, `format`, `weight_dtype`, `exact_dead_pct`, `effective_dead_pct`, `near_zero_pct`, `worst_layers`, `pruning_estimate`)
    - `REPORT.md` (plain-English summary)
    - `report.html` (Polar Studio interactive view)
    - `dot_matrix.svg` (+ `dot_matrix.png` when Pillow is available)

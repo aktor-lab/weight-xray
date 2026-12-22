@@ -130,6 +130,37 @@ def test_savings_outlier_warning():
     assert sav["ragged_128_bytes"] > 0
     assert sav["uniform_128_bytes"] == 0
     assert sav["outlier_warning"] is not None
+    assert sav["extrapolated"] is False
+    assert sav["scope"] == "exact_down_proj"
+
+    # Extrapolation when sampling 1/16 experts and 1/4 layers
+    sav_ext = compute_savings_breakdown(
+        [{"layer": 0, "total_width": 1024, "alive_widths": [512], "bytes_per_neuron": 1024.0, "total_experts": 16}],
+        layers_total=4,
+    )
+    assert sav_ext["extrapolated"] is True
+    assert sav_ext["scope"] == "extrapolated_down_proj"
+    assert sav_ext["unaligned_bytes"] == 512 * 1024 * 16 * 4
+
+
+def test_mxfp4_and_nvfp4_format_refinement(tmp_path: Path):
+    for label, scale_dt, expected_fmt in (("mx", "U8", "mxfp4"), ("nv", "F8_E4M3", "nvfp4")):
+        src = tmp_path / f"{label}_src"
+        src.mkdir()
+        (src / "config.json").write_text(json.dumps({"model_type": "mistral", "hidden_size": 16}), encoding="utf-8")
+        w = np.full((16, 32), 0x11, dtype=np.uint8)
+        w[:, :4] = 0x80
+        sc = np.full((16, 2), 0x38, dtype=np.uint8)
+        write_safetensors_file(
+            src / "model.safetensors",
+            {
+                "model.layers.0.block_sparse_moe.experts.0.w2.weight": (w, "U8"),
+                "model.layers.0.block_sparse_moe.experts.0.w2.weight_scale": (sc, scale_dt),
+            },
+        )
+        rep = scan_target(src, mode="exhaustive")
+        assert rep["format"] == expected_fmt
+        assert expected_fmt.upper() in rep["weight_dtype"]
 
 
 def _make_synthetic_moe(root: Path, dtype: str = "BF16") -> None:

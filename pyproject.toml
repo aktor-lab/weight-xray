@@ -10,10 +10,10 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [
-    { name = "Lasse (@lasse_ai)" },
-    { name = "Niklas Lenz (@niklaslenz_ai)" },
+    { name = "Lasse (@lasse_ai / Maxrio9)" },
+    { name = "Niklas Lenz (@niklaslenz_ai / Nipale-ai)" },
 ]
-keywords = ["llm", "moe", "pruning", "dead-neurons", "safetensors", "forensics", "aktor-lab"]
+keywords = ["llm", "moe", "pruning", "dead-neurons", "safetensors", "gguf", "exl3", "mxfp4", "nvfp4", "forensics", "aktor-lab"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
@@ -29,13 +29,22 @@ dependencies = [
     "numpy>=1.24",
 ]
 
+[project.urls]
+Homepage = "https://github.com/aktor-lab/weight-xray"
+Repository = "https://github.com/aktor-lab/weight-xray"
+Issues = "https://github.com/aktor-lab/weight-xray/issues"
+
 [project.optional-dependencies]
+viz = [
+    "pillow>=10.0",
+]
 fast = [
     "safetensors>=0.4",
     "torch>=2.1",
 ]
 dev = [
     "pytest>=7.4",
+    "pillow>=10.0",
 ]
 
 [project.scripts]

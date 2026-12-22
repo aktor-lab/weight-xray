@@ -505,15 +505,19 @@ def compute_layer_weighted_summary(per_layer: list[dict[str, Any]]) -> dict[str,
 def compute_savings_breakdown(
     layer_alive_widths: list[dict[str, Any]],
     bytes_per_neuron_factor: float = 1.0,
+    layers_total: int | None = None,
 ) -> dict[str, Any]:
     """
     Given per-layer list of dicts with:
-      {"layer": int, "total_width": int, "alive_widths": list[int], "bytes_per_neuron": float}
+      {"layer": int, "total_width": int, "alive_widths": list[int], "bytes_per_neuron": float,
+       optional "total_experts": int}
     compute theoretical byte savings for:
       - unaligned
       - ragged_32 / ragged_128
       - uniform_32 / uniform_128
     plus an explicit warning when outlier experts eat uniform savings.
+    When total_experts > len(alive_widths) or layers_total > scanned layers,
+    savings are extrapolated linearly to the full model's down_proj/w2 matrices.
     """
     tot_bytes = 0.0
     unaligned_saved = 0.0
@@ -521,6 +525,8 @@ def compute_savings_breakdown(
     rag128_saved = 0.0
     uni32_saved = 0.0
     uni128_saved = 0.0
+    n_scanned_layers = 0
+    extrapolated_experts = False
 
     outlier_layers: list[dict[str, Any]] = []
     for item in layer_alive_widths:
@@ -528,10 +534,15 @@ def compute_savings_breakdown(
         alives = [int(a) for a in item["alive_widths"]]
         if not alives or orig_w <= 0:
             continue
+        n_scanned_layers += 1
         bpn = float(item["bytes_per_neuron"]) * bytes_per_neuron_factor
         n_e = len(alives)
+        tot_e = int(item.get("total_experts") or n_e)
+        if tot_e > n_e:
+            extrapolated_experts = True
+        exp_scale = float(tot_e) / float(n_e)
         full_layer = orig_w * n_e * bpn
-        tot_bytes += full_layer
+        tot_bytes += full_layer * exp_scale
 
         keep_unaligned = sum(alives)
         keep_r32 = sum(max(32, ceil_mult(a, 32)) if a > 0 else 0 for a in alives)
@@ -540,11 +551,11 @@ def compute_savings_breakdown(
         keep_u32 = (max(32, ceil_mult(max_a, 32)) if max_a > 0 else 0) * n_e
         keep_u128 = (max(128, ceil_mult(max_a, 128)) if max_a > 0 else 0) * n_e
 
-        unaligned_saved += max(0.0, full_layer - keep_unaligned * bpn)
-        r32_s = max(0.0, full_layer - keep_r32 * bpn)
-        r128_s = max(0.0, full_layer - keep_r128 * bpn)
-        u32_s = max(0.0, full_layer - keep_u32 * bpn)
-        u128_s = max(0.0, full_layer - keep_u128 * bpn)
+        unaligned_saved += max(0.0, full_layer - keep_unaligned * bpn) * exp_scale
+        r32_s = max(0.0, full_layer - keep_r32 * bpn) * exp_scale
+        r128_s = max(0.0, full_layer - keep_r128 * bpn) * exp_scale
+        u32_s = max(0.0, full_layer - keep_u32 * bpn) * exp_scale
+        u128_s = max(0.0, full_layer - keep_u128 * bpn) * exp_scale
 
         rag32_saved += r32_s
         rag128_saved += r128_s
@@ -561,6 +572,19 @@ def compute_savings_breakdown(
                 }
             )
 
+    extrapolated_layers = bool(layers_total is not None and n_scanned_layers > 0 and int(layers_total) > n_scanned_layers)
+    if extrapolated_layers:
+        layer_scale = float(int(layers_total)) / float(n_scanned_layers)
+        tot_bytes *= layer_scale
+        unaligned_saved *= layer_scale
+        rag32_saved *= layer_scale
+        rag128_saved *= layer_scale
+        uni32_saved *= layer_scale
+        uni128_saved *= layer_scale
+
+    is_extrapolated = extrapolated_experts or extrapolated_layers
+    scope = "extrapolated_down_proj" if is_extrapolated else "exact_down_proj"
+
     gib = float(1024 ** 3)
     warning = None
     if rag128_saved > 0 and (uni128_saved / rag128_saved) < 0.75:
@@ -572,6 +596,8 @@ def compute_savings_breakdown(
         )
 
     return {
+        "scope": scope,
+        "extrapolated": is_extrapolated,
         "total_bytes": int(round(tot_bytes)),
         "total_gib": round(tot_bytes / gib, 4),
         "unaligned_bytes": int(round(unaligned_saved)),

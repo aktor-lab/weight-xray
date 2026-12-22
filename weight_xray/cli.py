@@ -56,6 +56,7 @@ def _build_audit_summary(rep: dict[str, Any], status: str = "ok", error_msg: str
         "error": error_msg,
         "source": rep.get("source"),
         "format": rep.get("format", rep.get("kind", "unknown")),
+        "weight_dtype": rep.get("weight_dtype") or (per_layer[0].get("dtype") if per_layer else "unknown"),
         "arch_family": rep.get("arch_family", "unknown"),
         "kind": rep.get("kind", "unknown"),
         "mode": rep.get("mode"),
@@ -79,10 +80,17 @@ def _build_audit_summary(rep: dict[str, Any], status: str = "ok", error_msg: str
             for l in worst_layers
         ],
         "pruning_estimate": {
+            "scope": sav.get("scope", "exact_down_proj"),
+            "extrapolated": bool(sav.get("extrapolated", False)),
             "unaligned_gib": sav.get("unaligned_gib", 0.0),
             "ragged_128_gib": sav.get("ragged_128_gib", 0.0),
             "uniform_128_gib": sav.get("uniform_128_gib", 0.0),
             "outlier_warning": sav.get("outlier_warning"),
+            "note": (
+                "down_proj/w2 bytes only (extrapolated to all layers and experts); paired up_proj/w1 compaction scales savings ~2x (2.125x MXFP4 with scales, 3x SwiGLU)."
+                if sav.get("extrapolated")
+                else "down_proj/w2 bytes only; paired up_proj/w1 compaction scales savings ~2x (2.125x MXFP4 with scales, 3x SwiGLU)."
+            ),
         },
         "network_mb_downloaded": rep.get("network_mb_downloaded", 0.0),
         "elapsed_sec": rep.get("elapsed_sec", 0.0),

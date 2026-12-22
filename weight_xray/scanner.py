@@ -942,6 +942,7 @@ def scan_target(
                 "total_width": lrecs[0]["neurons"],
                 "alive_widths": alive_widths,
                 "bytes_per_neuron": bpn,
+                "total_experts": n_e_tot,
             }
         )
         dead_pcts = [100.0 * r["dead_neurons"] / r["neurons"] if r["neurons"] else 0.0 for r in lrecs]
@@ -980,8 +981,30 @@ def scan_target(
 
     summary = summarize_records(all_recs)
     unbiased = compute_layer_weighted_summary(per_layer)
-    # Factor=2 approximates up+down (or w1+w2) compaction for reporting
-    savings = compute_savings_breakdown(layer_alive_widths, bytes_per_neuron_factor=1.0)
+    # Report down_proj/w2 bytes scaled to full model (total experts x total layers)
+    savings = compute_savings_breakdown(
+        layer_alive_widths,
+        bytes_per_neuron_factor=1.0,
+        layers_total=len(all_layers),
+    )
+
+    detected_format = plan.quant_format
+    primary_dtype = all_recs[0]["dtype"] if all_recs else "unknown"
+    scale_dt = next((r["scale_stats"]["scale_dtype"] for r in all_recs if "scale_stats" in r), None)
+    weight_dtype = primary_dtype
+    if primary_dtype in ("U8", "I8"):
+        if scale_dt in ("F8_E4M3", "F8_E5M2"):
+            weight_dtype = f"NVFP4 ({primary_dtype}+{scale_dt})"
+            if detected_format == "safetensors":
+                detected_format = "nvfp4"
+        elif scale_dt in ("U8", "I8"):
+            weight_dtype = f"MXFP4 ({primary_dtype}+UE8M0)"
+            if detected_format == "safetensors":
+                detected_format = "mxfp4"
+        else:
+            weight_dtype = f"FP4 ({primary_dtype})"
+    elif primary_dtype in ("F8_E4M3", "F8_E5M2") and detected_format == "safetensors":
+        detected_format = "fp8"
 
     is_exhaustive = (
         mode == "exhaustive"
@@ -1001,7 +1024,8 @@ def scan_target(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "target": target_str,
         "source": source,
-        "format": plan.quant_format,
+        "format": detected_format,
+        "weight_dtype": weight_dtype,
         "mode": mode,
         "coverage": coverage,
         "arch_family": plan.arch_family,
