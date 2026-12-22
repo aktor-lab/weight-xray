@@ -4,12 +4,31 @@ from __future__ import annotations
 
 import http.client
 import socket
+import threading
 import urllib.parse
 import urllib.request
 
 # Limit per address for the TCP connect only; reads keep the request timeout.
 CONNECT_TIMEOUT_SEC = 5.0
-_prefer_ipv4 = False
+_IPV6_FAIL_THRESHOLD = 3
+_state_lock = threading.Lock()
+_ipv6_failures = 0
+
+
+def _prefer_ipv4() -> bool:
+    with _state_lock:
+        return _ipv6_failures >= _IPV6_FAIL_THRESHOLD
+
+
+def _record_connect_result(family: int, succeeded: bool) -> None:
+    global _ipv6_failures
+    if family != socket.AF_INET6:
+        return
+    with _state_lock:
+        if succeeded:
+            _ipv6_failures = 0
+        else:
+            _ipv6_failures += 1
 
 
 def _connect_order(infos: list, prefer_ipv4: bool) -> list:
@@ -25,15 +44,15 @@ def _connect_order(infos: list, prefer_ipv4: bool) -> list:
 
 def _connect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
     """Like socket.create_connection, but a silent IPv6 route cannot stall the scan."""
-    global _prefer_ipv4
     if timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
         timeout = socket.getdefaulttimeout()
+    if timeout is not None and timeout <= 0:
+        raise TimeoutError("timed out")
     limit = CONNECT_TIMEOUT_SEC if timeout is None else min(CONNECT_TIMEOUT_SEC, timeout)
     host, port = address
     error: OSError | None = None
-    ipv6_failed = False
     for family, kind, proto, _, sockaddr in _connect_order(
-        socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM), _prefer_ipv4
+        socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM), _prefer_ipv4()
     ):
         sock = None
         try:
@@ -43,12 +62,11 @@ def _connect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=Non
                 sock.bind(source_address)
             sock.connect(sockaddr)
             sock.settimeout(timeout)
-            if ipv6_failed and family == socket.AF_INET:
-                _prefer_ipv4 = True
+            _record_connect_result(family, True)
             return sock
         except OSError as exc:
             error = exc
-            ipv6_failed = ipv6_failed or family == socket.AF_INET6
+            _record_connect_result(family, False)
             if sock is not None:
                 sock.close()
     raise error or OSError(f"getaddrinfo returns an empty list for {host}")
