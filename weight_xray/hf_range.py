@@ -23,9 +23,9 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
 
 from . import __version__
+from .net import _SafeRedirectHandler, open_url
 
 MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024
 MAX_HTTP_GET_BYTES = 64 * 1024 * 1024
@@ -58,26 +58,6 @@ def gb_to_cap_bytes(max_gb: float) -> int:
     if cap <= 0:
         raise ValueError(f"--max-gb is too small: {max_gb!r}")
     return cap
-
-
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Strip credentials when a redirect leaves the original origin."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is None:
-            return None
-        old = urlsplit(req.full_url)
-        dest = urlsplit(new_req.full_url)
-        if (old.scheme.lower(), old.netloc.lower()) != (dest.scheme.lower(), dest.netloc.lower()):
-            drop = {"authorization", "proxy-authorization", "cookie"}
-            new_req.headers = {
-                k: v for k, v in new_req.headers.items() if k.lower() not in drop
-            }
-            new_req.unredirected_hdrs = {
-                k: v for k, v in new_req.unredirected_hdrs.items() if k.lower() not in drop
-            }
-        return new_req
 
 
 class GatedRepoError(RuntimeError):
@@ -216,7 +196,6 @@ class HFRangeClient:
         self._hdr_lock = threading.Lock()
         self._file_list_cache: list[str] | None = None
         self._file_sizes_cache: list[tuple[str, int]] | None = None
-        self._opener = urllib.request.build_opener(_SafeRedirectHandler())
 
     def url(self, filename: str) -> str:
         return f"https://huggingface.co/{self.repo_id}/resolve/{self.revision}/{filename}"
@@ -267,7 +246,7 @@ class HFRangeClient:
                     if not self.tracker.reserve(hold):
                         raise BudgetExceededError(self.tracker.cap, hold)
                 req = urllib.request.Request(url, headers=headers)
-                with self._opener.open(req, timeout=self.timeout) as resp:
+                with open_url(req, timeout=self.timeout) as resp:
                     if expected is not None:
                         data = resp.read(expected + 1)
                     else:
@@ -344,7 +323,7 @@ class HFRangeClient:
                     if not self.tracker.reserve(hold):
                         raise BudgetExceededError(self.tracker.cap, hold)
                 req = urllib.request.Request(u, headers=headers)
-                with self._opener.open(req, timeout=self.timeout) as resp:
+                with open_url(req, timeout=self.timeout) as resp:
                     data = resp.read(length + 1)
                 if len(data) > length:
                     raise RuntimeError(

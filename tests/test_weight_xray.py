@@ -1188,3 +1188,125 @@ def test_remote_quick_row_slice_preserves_axis_and_pairs(monkeypatch):
     assert pair["down_exact_dead"] == 1
     assert pair["up_exact_dead"] == 1
     assert pair["both_exact_dead"] == 1
+
+
+def test_hf_token_is_not_sent_to_redirect_targets(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from weight_xray.hf_range import HFRangeClient
+    from weight_xray.net import _SafeRedirectHandler, _origin
+
+    # Default port normalization: http://example.com == http://example.com:80
+    assert _origin("http://Example.COM/a") == _origin("http://example.com:80/b")
+    assert _origin("https://example.com/a") == _origin("https://example.com:443/b")
+    assert _origin("https://example.com:8443/a") != _origin("https://example.com/b")
+
+    # Verify Authorization, Proxy-Authorization, and Cookie are stripped from both headers and unredirected_hdrs.
+    handler = _SafeRedirectHandler()
+    orig_req = urllib.request.Request(
+        "https://huggingface.co/org/repo/resolve/main/a.bin",
+        headers={
+            "Authorization": "Bearer secret",
+            "Proxy-Authorization": "Basic proxy",
+            "Cookie": "sid=123",
+            "User-Agent": "weight-xray",
+        },
+    )
+    orig_req.add_unredirected_header("Authorization", "Bearer unredir")
+    orig_req.add_unredirected_header("Cookie", "u=1")
+    cross = handler.redirect_request(orig_req, None, 302, "Found", {}, "https://cdn.example.invalid/blob")
+    assert cross is not None
+    for hdrs in (cross.headers, cross.unredirected_hdrs):
+        lower_keys = {k.lower() for k in hdrs}
+        assert "authorization" not in lower_keys
+        assert "proxy-authorization" not in lower_keys
+        assert "cookie" not in lower_keys
+
+    same_default_port = handler.redirect_request(
+        orig_req, None, 302, "Found", {}, "https://huggingface.co:443/org/repo2/resolve/main/a.bin"
+    )
+    assert same_default_port is not None
+    assert same_default_port.get_header("Authorization") == "Bearer secret"
+
+    seen: list[tuple[str, str, str | None]] = []
+
+    def serve(name: str, redirects: dict[str, str]) -> ThreadingHTTPServer:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((name, self.path, self.headers.get("Authorization")))
+                if self.path in redirects:
+                    self.send_response(302)
+                    self.send_header("Location", redirects[self.path])
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    for var in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+    cdn = serve("cdn", {})
+    hub_redirects = {"/moved": "/same", "/file": f"http://127.0.0.1:{cdn.server_address[1]}/blob"}
+    hub = serve("hub", hub_redirects)
+    try:
+        base = f"http://127.0.0.1:{hub.server_address[1]}"
+        client = HFRangeClient("org/model", retries=1)
+        assert client.http_get(base + "/moved") == b"ok"
+        assert client.http_get(base + "/file") == b"ok"
+    finally:
+        hub.shutdown()
+        cdn.shutdown()
+    assert seen == [
+        ("hub", "/moved", "Bearer test-token"),
+        ("hub", "/same", "Bearer test-token"),
+        ("hub", "/file", "Bearer test-token"),
+        ("cdn", "/blob", None),
+    ]
+
+
+def test_silent_ipv6_route_falls_back_to_ipv4(monkeypatch):
+    import socket
+
+    from weight_xray import net
+
+    attempts: list[tuple[int, float]] = []
+
+    class FakeSocket:
+        def __init__(self, family, kind, proto):
+            self.family = family
+            self.timeout = None
+
+        def settimeout(self, value):
+            self.timeout = value
+
+        def connect(self, sockaddr):
+            attempts.append((self.family, self.timeout))
+            if self.family == socket.AF_INET6:
+                raise TimeoutError("timed out")
+
+        def close(self):
+            pass
+
+    v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 443, 0, 0))
+    v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))
+    monkeypatch.setattr(net.socket, "getaddrinfo", lambda *a, **k: [v6, v6, v6, v4])
+    monkeypatch.setattr(net.socket, "socket", FakeSocket)
+    monkeypatch.setattr(net, "_prefer_ipv4", False)
+
+    sock = net._connect(("example.invalid", 443), timeout=60)
+    assert sock.family == socket.AF_INET
+    assert sock.timeout == 60  # the read timeout is restored after connecting
+    assert attempts == [(socket.AF_INET6, net.CONNECT_TIMEOUT_SEC), (socket.AF_INET, net.CONNECT_TIMEOUT_SEC)]
+
+    attempts.clear()
+    net._connect(("example.invalid", 443), timeout=60)
+    assert [family for family, _ in attempts] == [socket.AF_INET]
