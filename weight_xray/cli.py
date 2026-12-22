@@ -65,6 +65,8 @@ def _build_audit_summary(rep: dict[str, Any], status: str = "ok", error_msg: str
         "coverage": rep.get("coverage"),
         "layers_total": rep.get("layers_total", 0),
         "layers_scanned": rep.get("layers_scanned", 0),
+        "row_sliced_tensors": int(rep.get("row_sliced_tensors", 0) or 0),
+        "partial_row_sampling": bool(rep.get("partial_row_sampling", False)),
         "exact_dead_pct": round(float(u.get("dead_neuron_pct", 0.0)), 6),
         "effective_dead_pct": round(float(u.get("effective_dead_neuron_pct", 0.0)), 6),
         "near_zero_pct": round(float(u["near_zero_rms_pct"]), 6) if u.get("near_zero_rms_pct") is not None else None,

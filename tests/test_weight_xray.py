@@ -793,3 +793,298 @@ def test_audit_cli_stdout_summary_and_quiet(tmp_path: Path, capsys):
     assert len(lines_q) == 1
     assert lines_q[0].startswith("weight-xray audit [OK]")
     assert "dead=" in lines_q[0] and "png=" in lines_q[0]
+
+
+def _write_q8_gguf_with_dead_columns(path: Path, rows: int = 8, cols: int = 64) -> None:
+    def gguf_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    payload = bytearray()
+    for _ in range(rows):
+        for b in range(cols // 32):
+            qs = np.full(32, 2, dtype=np.int8)
+            if b in (0, 1):
+                qs[0] = 0  # dead columns 0 and 32 across every row
+            payload += struct.pack("<e", 1.0) + qs.tobytes()
+    hdr = bytearray()
+    hdr += b"GGUF" + struct.pack("<IQQ", 3, 1, 0)
+    hdr += gguf_str("blk.0.ffn_down.weight")
+    hdr += struct.pack("<I", 2) + struct.pack("<QQ", cols, rows)
+    hdr += struct.pack("<IQ", 8, 0)  # Q8_0, offset 0
+    hdr += bytes((32 - (len(hdr) % 32)) % 32)
+    path.write_bytes(bytes(hdr) + bytes(payload))
+
+
+def test_gguf_dead_columns_not_quant_blocks(tmp_path: Path):
+    gpath = tmp_path / "dead_cols.gguf"
+    _write_q8_gguf_with_dead_columns(gpath)
+    rep = scan_target(gpath, mode="quick")
+    assert rep["format"] == "gguf"
+    assert rep["layers_scanned"] == 1
+    # 2 dead output-channel columns out of 64; zero quant blocks must stay 0.
+    assert rep["summary"]["dead_neurons"] == 2
+    assert rep["summary"]["neurons"] == 64
+    assert rep["summary"]["dead_neuron_pct"] == pytest.approx(3.125)
+    assert rep["summary"]["zero_quant_blocks"] == 0
+    assert rep["summary"]["total_quant_blocks"] == 16
+    assert any("zero_quant_blocks" in c for c in rep["honest_catches"])
+
+
+def test_byte_budget_strict_and_http_cap(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from weight_xray.hf_range import (
+        BudgetExceededError,
+        ByteTracker,
+        HFRangeClient,
+        gb_to_cap_bytes,
+    )
+
+    tracker = ByteTracker(100)
+    assert tracker.reserve(60)
+    assert not tracker.reserve(50)  # strict: no allow_first bypass
+    tracker.release(60)
+    assert tracker.reserve(100)
+    tracker.commit(100, 10)
+    assert tracker.get() == 10
+    assert not tracker.add_checked(91)
+    assert tracker.add_checked(90)
+    assert tracker.get() == 100
+    with pytest.raises(ValueError):
+        gb_to_cap_bytes(0)
+    with pytest.raises(ValueError):
+        gb_to_cap_bytes(float("nan"))
+    assert gb_to_cap_bytes(0.001) == int(0.001 * (1024 ** 3))
+
+    class _BigHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"x" * 1024
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _BigHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        client = HFRangeClient("fake/repo", cap_bytes=100)
+        url = f"http://127.0.0.1:{port}/weights"
+        with pytest.raises(BudgetExceededError):
+            client.http_get(url)
+        assert client.tracker.get() == 0
+        with pytest.raises(BudgetExceededError):
+            client.http_get(url, 0, 199)
+        assert client.tracker.get() == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_redirect_handler_strips_auth_cross_origin():
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from weight_xray.hf_range import _SafeRedirectHandler
+
+    seen: dict[str, str | None] = {}
+
+    class _Target(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/redir":
+                self.send_response(302)
+                self.send_header("Location", "/final_same")
+                self.end_headers()
+                return
+            if self.path.startswith("/final"):
+                seen[self.path] = self.headers.get("Authorization")
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    target = HTTPServer(("127.0.0.1", 0), _Target)
+    tport = target.server_address[1]
+    threading.Thread(target=target.serve_forever, daemon=True).start()
+
+    class _Origin(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{tport}/final_cross")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    origin = HTTPServer(("127.0.0.1", 0), _Origin)
+    oport = origin.server_address[1]
+    threading.Thread(target=origin.serve_forever, daemon=True).start()
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{tport}/redir", headers={"Authorization": "Bearer SECRET"}
+        )
+        with opener.open(req, timeout=5) as r:
+            assert r.read() == b"ok"
+        assert seen["/final_same"] == "Bearer SECRET"
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{oport}/cross", headers={"Authorization": "Bearer SECRET"}
+        )
+        with opener.open(req, timeout=5) as r:
+            assert r.read() == b"ok"
+        assert seen["/final_cross"] is None
+    finally:
+        for srv in (origin, target):
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_web_ui_rejects_csrf_and_invalid_scan_params():
+    srv = create_server(host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}/api/scan"
+
+    def _post(body: bytes, headers: dict[str, str]) -> int:
+        req = urllib.request.Request(base, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5):
+                return 200
+        except urllib.error.HTTPError as exc:
+            return int(exc.code)
+
+    try:
+        assert _post(b'{"target":"x"}', {"Content-Type": "text/plain"}) == 415
+        assert (
+            _post(
+                b'{"target":"x"}',
+                {"Content-Type": "application/json", "Origin": "http://evil.example"},
+            )
+            == 403
+        )
+        assert (
+            _post(b'{"target":"x","mode":"bad"}', {"Content-Type": "application/json"})
+            == 400
+        )
+        assert (
+            _post(b'{"target":"x","max_gb":9999}', {"Content-Type": "application/json"})
+            == 400
+        )
+        assert (
+            _post(b'{"target":"x","max_gb":-1}', {"Content-Type": "application/json"})
+            == 400
+        )
+        assert (
+            _post(b'{"target":"x","max_gb":1.5}', {"Content-Type": "application/json"})
+            == 200
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_prune_guard_aux_copy_and_verify_scope(tmp_path: Path):
+    src = tmp_path / "src_guard"
+    _make_synthetic_moe(src, dtype="BF16")
+    (src / "tokenizer.json").write_text('{"version":"1"}', encoding="utf-8")
+    (src / "generation_config.json").write_text('{"max_new_tokens":8}', encoding="utf-8")
+    (src / "sub").mkdir()
+    (src / "sub" / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    (src / "pytorch_model.bin").write_bytes(b"old weights must not be copied")
+
+    with pytest.raises(ValueError, match="same directory"):
+        prune_model(src, src, mode="exact", layout="uniform", align=16)
+    with pytest.raises(ValueError, match="inside the source"):
+        prune_model(src, src / "out", mode="exact", layout="uniform", align=16)
+    with pytest.raises(ValueError, match="parent directory"):
+        prune_model(src, tmp_path, mode="exact", layout="uniform", align=16)
+
+    out = tmp_path / "pruned_guard"
+    rec = prune_model(src, out, mode="exact", layout="uniform", align=16)
+    assert (out / "tokenizer.json").read_text(encoding="utf-8") == '{"version":"1"}'
+    assert (out / "generation_config.json").exists()
+    assert (out / "sub" / "chat_template.jinja").read_text(encoding="utf-8") == "{{ messages }}"
+    assert not (out / "pytorch_model.bin").exists()
+    copied_paths = {f["path"] for f in rec["copied_files"]}
+    assert {"tokenizer.json", "generation_config.json", "sub/chat_template.jinja"} <= copied_paths
+    assert "pytorch_model.bin" not in copied_paths
+
+    ver = verify_pruned_model(src, out, samples=8, seed=0)
+    assert ver["verification_scope"] == "mlp_block_forward_synthetic_probes"
+    assert ver["full_model_logits_checked"] is False
+
+
+def test_remote_quick_row_slice_preserves_axis_and_pairs(monkeypatch):
+    import weight_xray.scanner as scanner_mod
+    from weight_xray.hf_range import ByteTracker
+
+    hidden, inter = 128, 128
+    rng = np.random.default_rng(7)
+    d = rng.standard_normal((hidden, inter)).astype(np.float32) * 0.1
+    d[:, 0] = 0.0
+    u = rng.standard_normal((inter, hidden)).astype(np.float32) * 0.1
+    u[0, :] = 0.0
+    db = f32_to_bf16_u16(d).tobytes()
+    ub = f32_to_bf16_u16(u).tobytes()
+    payload = db + ub
+    down_key = "layers.0.mixer.experts.0.down_proj.weight"
+    up_key = "layers.0.mixer.experts.0.up_proj.weight"
+    meta = {
+        down_key: {"dtype": "BF16", "shape": [hidden, inter], "data_offsets": [0, len(db)]},
+        up_key: {"dtype": "BF16", "shape": [inter, hidden], "data_offsets": [len(db), len(db) + len(ub)]},
+    }
+    wm = {k: "model.safetensors" for k in meta}
+    cfg = {
+        "model_type": "nemotron_h",
+        "hidden_size": hidden,
+        "moe_intermediate_size": inter,
+        "mlp_hidden_act": "relu2",
+    }
+
+    class _FakeClient:
+        def __init__(self, repo_id: str, revision: str = "main", cap_bytes: int = 0, workers: int = 8):
+            self.tracker = ByteTracker(cap_bytes)
+            self.workers = workers
+
+        def fetch_index(self):
+            return dict(wm), dict(cfg)
+
+        def ensure_headers(self, shards):
+            return {"model.safetensors": (0, meta)}
+
+        def fetch_tensor_raw(self, shard, info, reserved=False):
+            s0, s1 = info["data_offsets"]
+            data = payload[s0:s1]
+            assert self.tracker.add_checked(len(data))
+            return data
+
+        def fetch_tensor_slice_raw(self, shard, info, rel_start, rel_end, reserved=False):
+            s0, _ = info["data_offsets"]
+            data = payload[s0 + rel_start : s0 + rel_end]
+            assert self.tracker.add_checked(len(data))
+            return data
+
+    monkeypatch.setattr(scanner_mod, "HFRangeClient", _FakeClient)
+    monkeypatch.setattr(scanner_mod, "_QUICK_REMOTE_TENSOR_CAP_BYTES", 4096)
+    rep = scanner_mod.scan_target("fake-org/fake-model", mode="quick", max_gb=0.01)
+    assert rep["kind"] == "moe_2d"
+    assert rep["row_sliced_tensors"] == 1
+    assert rep["partial_row_sampling"] is True
+    assert any("Row-sliced sampling" in c for c in rep["honest_catches"])
+    pairs = rep["paired_up_proj_checks"]
+    assert len(pairs) == 1
+    pair = pairs[0]
+    assert pair["up_row_sliced"] is True
+    assert pair["pair_compared_over"] == "sampled_prefix_rows"
+    assert pair["down_exact_dead"] == 1
+    assert pair["up_exact_dead"] == 1
+    assert pair["both_exact_dead"] == 1

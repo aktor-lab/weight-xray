@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -22,11 +23,61 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 from . import __version__
 
 MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024
 MAX_HTTP_GET_BYTES = 64 * 1024 * 1024
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when a request would exceed the configured --max-gb byte budget."""
+
+    def __init__(self, cap_bytes: int, requested: int | None = None) -> None:
+        self.cap_bytes = int(cap_bytes)
+        self.requested = int(requested) if requested is not None else None
+        detail = (
+            f" (requested {self.requested} bytes)" if self.requested is not None else ""
+        )
+        super().__init__(
+            f"Network byte budget exceeded: cap={self.cap_bytes} bytes{detail}. "
+            "Increase --max-gb or use a local model directory."
+        )
+
+
+def gb_to_cap_bytes(max_gb: float) -> int:
+    """Validate --max-gb and convert it to a strict byte cap."""
+    try:
+        val = float(max_gb)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"--max-gb must be a positive finite number, got {max_gb!r}") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"--max-gb must be a positive finite number, got {max_gb!r}")
+    cap = int(val * (1024 ** 3))
+    if cap <= 0:
+        raise ValueError(f"--max-gb is too small: {max_gb!r}")
+    return cap
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip credentials when a redirect leaves the original origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old = urlsplit(req.full_url)
+        dest = urlsplit(new_req.full_url)
+        if (old.scheme.lower(), old.netloc.lower()) != (dest.scheme.lower(), dest.netloc.lower()):
+            drop = {"authorization", "proxy-authorization", "cookie"}
+            new_req.headers = {
+                k: v for k, v in new_req.headers.items() if k.lower() not in drop
+            }
+            new_req.unredirected_hdrs = {
+                k: v for k, v in new_req.unredirected_hdrs.items() if k.lower() not in drop
+            }
+        return new_req
 
 
 class GatedRepoError(RuntimeError):
@@ -82,7 +133,7 @@ def _base_headers() -> dict[str, str]:
 
 
 class ByteTracker:
-    """Thread-safe network byte budget tracker."""
+    """Thread-safe network byte budget tracker with strict reservations."""
 
     def __init__(self, cap_bytes: int) -> None:
         self.cap = int(cap_bytes)
@@ -95,6 +146,15 @@ class ByteTracker:
             self._bytes += int(n)
             return self._bytes
 
+    def add_checked(self, n: int) -> bool:
+        """Atomically add n bytes only if the strict cap is not exceeded."""
+        with self._lock:
+            n = int(n)
+            if n < 0 or (self._bytes + n) > self.cap:
+                return False
+            self._bytes += n
+            return True
+
     def get(self) -> int:
         with self._lock:
             return self._bytes
@@ -103,17 +163,20 @@ class ByteTracker:
         with self._lock:
             return max(0, self.cap - self._bytes)
 
+    def available_for_unreserved(self) -> int:
+        with self._lock:
+            return max(0, self.cap - self._bytes - self._reserved)
+
     def can_fit(self, n: int) -> bool:
         with self._lock:
             return (self._bytes + self._reserved + int(n)) <= self.cap
 
-    def reserve(self, n: int, allow_first: bool = False) -> bool:
-        """Atomically reserve n bytes before starting a parallel HTTP Range download."""
+    def reserve(self, n: int) -> bool:
+        """Atomically reserve n bytes; never lets an in-flight request exceed cap."""
         with self._lock:
             n = int(n)
-            if allow_first and self._bytes == 0 and self._reserved == 0:
-                self._reserved += n
-                return True
+            if n < 0:
+                return False
             if (self._bytes + self._reserved + n) <= self.cap:
                 self._reserved += n
                 return True
@@ -122,6 +185,12 @@ class ByteTracker:
     def release(self, n: int) -> None:
         with self._lock:
             self._reserved = max(0, self._reserved - int(n))
+
+    def commit(self, reserved: int, actual: int) -> None:
+        """Convert a finished reservation into counted bytes."""
+        with self._lock:
+            self._reserved = max(0, self._reserved - int(reserved))
+            self._bytes += int(actual)
 
 
 class HFRangeClient:
@@ -147,6 +216,7 @@ class HFRangeClient:
         self._hdr_lock = threading.Lock()
         self._file_list_cache: list[str] | None = None
         self._file_sizes_cache: list[tuple[str, int]] | None = None
+        self._opener = urllib.request.build_opener(_SafeRedirectHandler())
 
     def url(self, filename: str) -> str:
         return f"https://huggingface.co/{self.repo_id}/resolve/{self.revision}/{filename}"
@@ -168,33 +238,71 @@ class HFRangeClient:
         start: int | None = None,
         end: int | None = None,
         max_bytes: int = MAX_HTTP_GET_BYTES,
+        reserved: bool = False,
     ) -> bytes:
+        """GET bytes under the strict byte budget.
+
+        `reserved=True` means the caller already holds a ByteTracker reservation
+        covering this request (e.g. a Phase-1 scanner reservation); otherwise
+        this method atomically reserves the request size itself.
+        """
         headers = dict(self._headers)
         expected: int | None = None
         if start is not None and end is not None:
             headers["Range"] = f"bytes={start}-{end}"
             expected = end - start + 1
+            if expected <= 0:
+                raise ValueError(f"Invalid HTTP Range {start}-{end}")
         last_exc: Exception | None = None
         for attempt in range(self.retries):
+            hold = 0
             try:
+                if not reserved:
+                    if expected is not None:
+                        hold = expected
+                    else:
+                        hold = min(int(max_bytes), self.tracker.available_for_unreserved())
+                        if hold <= 0:
+                            raise BudgetExceededError(self.tracker.cap, 1)
+                    if not self.tracker.reserve(hold):
+                        raise BudgetExceededError(self.tracker.cap, hold)
                 req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with self._opener.open(req, timeout=self.timeout) as resp:
                     if expected is not None:
                         data = resp.read(expected + 1)
                     else:
-                        data = resp.read(max_bytes + 1)
+                        if not reserved:
+                            content_length = resp.headers.get("Content-Length") if resp.headers else None
+                            if content_length is not None:
+                                try:
+                                    if int(content_length) > hold:
+                                        raise BudgetExceededError(
+                                            self.tracker.cap, int(content_length)
+                                        )
+                                except ValueError:
+                                    pass
+                        data = resp.read(hold + 1)
                 if expected is not None:
                     if len(data) != expected:
                         raise RuntimeError(
                             f"Short or oversized HTTP range read: got {len(data)} bytes, expected {expected}"
                         )
-                elif len(data) > max_bytes:
-                    raise ValueError(
-                        f"Non-range HTTP response exceeded {max_bytes} bytes cap: {url}"
-                    )
-                self.tracker.add(len(data))
+                elif len(data) > hold:
+                    raise BudgetExceededError(self.tracker.cap, len(data))
+                if reserved:
+                    if not self.tracker.add_checked(len(data)):
+                        raise BudgetExceededError(self.tracker.cap, len(data))
+                else:
+                    self.tracker.commit(hold, len(data))
+                    hold = 0
                 return data
+            except BudgetExceededError:
+                if hold:
+                    self.tracker.release(hold)
+                raise
             except urllib.error.HTTPError as exc:
+                if hold:
+                    self.tracker.release(hold)
                 if exc.code in (401, 403):
                     raise GatedRepoError(self.repo_id, exc.code) from exc
                 if exc.code == 404:
@@ -208,6 +316,8 @@ class HFRangeClient:
                     raise
                 raise
             except Exception as exc:
+                if hold:
+                    self.tracker.release(hold)
                 last_exc = exc
                 if attempt < self.retries - 1:
                     time.sleep(self._retry_delay(attempt))
@@ -215,7 +325,9 @@ class HFRangeClient:
         assert last_exc is not None
         raise last_exc
 
-    def http_get_range_prefix(self, filename: str, start: int, length: int) -> bytes:
+    def http_get_range_prefix(
+        self, filename: str, start: int, length: int, reserved: bool = False
+    ) -> bytes:
         """Fetch up to `length` bytes starting at `start` (tolerates EOF shorter than length)."""
         if length <= 0:
             return b""
@@ -225,17 +337,33 @@ class HFRangeClient:
         u = self.url(filename)
         last_exc: Exception | None = None
         for attempt in range(self.retries):
+            hold = 0
             try:
+                if not reserved:
+                    hold = int(length)
+                    if not self.tracker.reserve(hold):
+                        raise BudgetExceededError(self.tracker.cap, hold)
                 req = urllib.request.Request(u, headers=headers)
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with self._opener.open(req, timeout=self.timeout) as resp:
                     data = resp.read(length + 1)
                 if len(data) > length:
                     raise RuntimeError(
                         f"Oversized HTTP range prefix read: got >{length} bytes for {filename}"
                     )
-                self.tracker.add(len(data))
+                if reserved:
+                    if not self.tracker.add_checked(len(data)):
+                        raise BudgetExceededError(self.tracker.cap, len(data))
+                else:
+                    self.tracker.commit(hold, len(data))
+                    hold = 0
                 return data
+            except BudgetExceededError:
+                if hold:
+                    self.tracker.release(hold)
+                raise
             except urllib.error.HTTPError as exc:
+                if hold:
+                    self.tracker.release(hold)
                 if exc.code in (401, 403):
                     raise GatedRepoError(self.repo_id, exc.code) from exc
                 if exc.code == 404:
@@ -251,6 +379,8 @@ class HFRangeClient:
                     raise
                 raise
             except Exception as exc:
+                if hold:
+                    self.tracker.release(hold)
                 last_exc = exc
                 if attempt < self.retries - 1:
                     time.sleep(self._retry_delay(attempt))
@@ -370,13 +500,22 @@ class HFRangeClient:
         with self._hdr_lock:
             return dict(self._hdr_cache)
 
-    def fetch_tensor_raw(self, shard: str, info: dict[str, Any]) -> bytes:
+    def fetch_tensor_raw(self, shard: str, info: dict[str, Any], reserved: bool = False) -> bytes:
         ds, _ = self.fetch_shard_header(shard)
         s0, s1 = info["data_offsets"]
-        return self.http_get(self.url(shard), ds + s0, ds + s1 - 1)
+        return self.http_get(self.url(shard), ds + s0, ds + s1 - 1, reserved=reserved)
 
-    def fetch_tensor_slice_raw(self, shard: str, info: dict[str, Any], rel_start: int, rel_end: int) -> bytes:
+    def fetch_tensor_slice_raw(
+        self,
+        shard: str,
+        info: dict[str, Any],
+        rel_start: int,
+        rel_end: int,
+        reserved: bool = False,
+    ) -> bytes:
         """Fetch a sub-range within a tensor (used for fused 3D expert tensors)."""
         ds, _ = self.fetch_shard_header(shard)
         s0, _ = info["data_offsets"]
-        return self.http_get(self.url(shard), ds + s0 + rel_start, ds + s0 + rel_end - 1)
+        return self.http_get(
+            self.url(shard), ds + s0 + rel_start, ds + s0 + rel_end - 1, reserved=reserved
+        )

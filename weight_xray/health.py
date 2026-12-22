@@ -44,7 +44,13 @@ from .gguf import (
     parse_gguf_local,
     parse_gguf_remote,
 )
-from .hf_range import GatedRepoError, HFRangeClient, RepoNotFoundError
+from .hf_range import (
+    BudgetExceededError,
+    GatedRepoError,
+    HFRangeClient,
+    RepoNotFoundError,
+    gb_to_cap_bytes,
+)
 from .safetensors_io import (
     load_local_safetensors_index,
     parse_safetensors_header,
@@ -1250,7 +1256,9 @@ class _ModelHandle:
                 return None
             try:
                 info = {"data_offsets": list(tm.data_offsets)}
-                return self.hf_client.fetch_tensor_slice_raw(tm.shard, info, start, end)
+                return self.hf_client.fetch_tensor_slice_raw(
+                    tm.shard, info, start, end, reserved=True
+                )
             finally:
                 self.hf_client.tracker.release(nbytes)
 
@@ -1267,7 +1275,9 @@ class _ModelHandle:
             if not self.hf_client.tracker.reserve(nbytes):
                 return None
             try:
-                return self.hf_client.http_get_range_prefix(tm.shard, tm.abs_offset + start, nbytes)
+                return self.hf_client.http_get_range_prefix(
+                    tm.shard, tm.abs_offset + start, nbytes, reserved=True
+                )
             finally:
                 self.hf_client.tracker.release(nbytes)
 
@@ -2870,7 +2880,7 @@ def run_health_suite(
 ) -> dict[str, Any]:
     """Run all 7 deterministic forensic health checks on a local or HF model."""
     t0 = time.time()
-    cap_bytes = max(32 * 1024 * 1024, int(float(max_gb) * (1024 ** 3)))
+    cap_bytes = gb_to_cap_bytes(max_gb)
     target_str = str(target)
 
     try:
@@ -2879,24 +2889,29 @@ def run_health_suite(
         return _unavailable_health_report(target_str, mode, "gated", exc.hint, t0)
     except RepoNotFoundError as exc:
         return _unavailable_health_report(target_str, mode, "not_found", exc.hint, t0)
+    except BudgetExceededError as exc:
+        return _unavailable_health_report(target_str, mode, "budget_exceeded", str(exc), t0)
 
     sampled_corruptions: list[dict[str, Any]] = []
 
-    # Run Check 7 first (header-only <2 MB receipt)
-    c_vram = compute_vram_fit_receipt(
-        cfg=handle.cfg,
-        weight_bytes=handle.total_weight_bytes,
-        dtype_bytes=handle.dtype_bytes,
-        weight_source=handle.weight_source,
-        gguf_meta=handle.gguf_meta,
-    )
-    # Run tiny-byte checks (norms + routers) before heavier matrix slices
-    c_norms = _run_check_norm_gammas(handle, mode, sampled_corruptions)
-    c_routers = _run_check_moe_routers(handle, mode, sampled_corruptions)
-    c_outliers = _run_check_outliers(handle, mode, sampled_corruptions)
-    c_rank = _run_check_effective_rank(handle, mode)
-    c_aux = _run_check_aux_modules(handle, mode)
-    c_quant = _run_check_quant_corruption(handle, sampled_corruptions)
+    try:
+        # Run Check 7 first (header-only <2 MB receipt)
+        c_vram = compute_vram_fit_receipt(
+            cfg=handle.cfg,
+            weight_bytes=handle.total_weight_bytes,
+            dtype_bytes=handle.dtype_bytes,
+            weight_source=handle.weight_source,
+            gguf_meta=handle.gguf_meta,
+        )
+        # Run tiny-byte checks (norms + routers) before heavier matrix slices
+        c_norms = _run_check_norm_gammas(handle, mode, sampled_corruptions)
+        c_routers = _run_check_moe_routers(handle, mode, sampled_corruptions)
+        c_outliers = _run_check_outliers(handle, mode, sampled_corruptions)
+        c_rank = _run_check_effective_rank(handle, mode)
+        c_aux = _run_check_aux_modules(handle, mode)
+        c_quant = _run_check_quant_corruption(handle, sampled_corruptions)
+    except BudgetExceededError as exc:
+        return _unavailable_health_report(target_str, mode, "budget_exceeded", str(exc), t0)
 
     checks = {
         "outliers": c_outliers,

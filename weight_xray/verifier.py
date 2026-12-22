@@ -240,6 +240,12 @@ def verify_pruned_model(
         "layout": "ragged" if is_ragged else "uniform",
         "samples_checked": len(targets),
         "passed": passed,
+        "verification_scope": "mlp_block_forward_synthetic_probes",
+        "full_model_logits_checked": False,
+        "notes": (
+            "Compares sampled MLP/MoE expert blocks on synthetic Gaussian and sparse-Laplace probes; "
+            "does not load the full causal LM or verify end-to-end Hugging Face logits."
+        ),
         "gate": {"min_cosine_sim": 0.999999, "max_rel_l2": 1e-5},
         "max_abs_err": max_abs_err,
         "max_rel_l2": max_rel_l2,

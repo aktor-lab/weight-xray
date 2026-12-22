@@ -9,9 +9,10 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import threading
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 import webbrowser
 
 from . import __version__
@@ -336,20 +337,65 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
             if path != "/api/scan":
                 self._send_json({"error": "Not found"}, code=404)
                 return
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json({"error": "Content-Type must be application/json"}, code=415)
+                return
+            origin = self.headers.get("Origin")
+            if origin:
+                parsed_origin = urlsplit(origin)
+                host = (self.headers.get("Host") or "").strip().lower()
+                if (
+                    parsed_origin.scheme.lower() not in ("http", "https")
+                    or parsed_origin.netloc.lower() != host
+                ):
+                    self._send_json({"error": "Cross-origin requests are not allowed"}, code=403)
+                    return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                length = 0
-            raw = self.rfile.read(max(0, min(length, 65536)))
+                length = -1
+            if length < 0 or length > 65536:
+                self._send_json({"error": "Invalid Content-Length"}, code=400)
+                return
+            raw = self.rfile.read(length)
             try:
                 body = json.loads(raw.decode("utf-8"))
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 self._send_json({"error": "Invalid JSON"}, code=400)
                 return
-            target = str(body.get("target", "")).strip()
-            if not target:
-                self._send_json({"error": "Missing target"}, code=400)
+            if not isinstance(body, dict):
+                self._send_json({"error": "JSON body must be an object"}, code=400)
                 return
+            target = str(body.get("target", "")).strip()
+            if not target or len(target) > 512:
+                self._send_json({"error": "Missing or invalid target"}, code=400)
+                return
+            mode = str(body.get("mode", "quick"))
+            if mode not in ("quick", "deep", "exhaustive"):
+                self._send_json({"error": "Invalid mode"}, code=400)
+                return
+            try:
+                rms_thresh = float(body.get("rms_thresh", 1e-4))
+                max_gb = float(body.get("max_gb", 1.0))
+                workers = int(body.get("workers", 8))
+            except (TypeError, ValueError):
+                self._send_json({"error": "Invalid numeric scan parameter"}, code=400)
+                return
+            if not math.isfinite(rms_thresh) or rms_thresh <= 0:
+                self._send_json({"error": "rms_thresh must be positive"}, code=400)
+                return
+            if not math.isfinite(max_gb) or max_gb <= 0 or max_gb > 64.0:
+                self._send_json({"error": "max_gb must be in (0, 64]"}, code=400)
+                return
+            workers = max(1, min(64, workers))
+            params = {
+                "target": target,
+                "mode": mode,
+                "rms_thresh": rms_thresh,
+                "max_gb": max_gb,
+                "workers": workers,
+            }
             with state.lock:
                 if state.state == "running":
                     self._send_json({"error": "Scan already running"}, code=409)
@@ -358,7 +404,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
                 state.pct = 2
                 state.error = None
                 state.message = f"Scanning {target}..."
-            t = threading.Thread(target=_run_scan, args=(body,), daemon=True)
+            t = threading.Thread(target=_run_scan, args=(params,), daemon=True)
             t.start()
             self._send_json({"started": True, "target": target})
 

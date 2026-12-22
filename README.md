@@ -42,6 +42,8 @@ weight-xray audit mistralai/NemoChonk-Nano-95B-A7B-Preview --out ./audit-out --m
 
 CPU-only, supports **7 formats**: `BF16`, `F16`/`F32`, `FP8`, `MXFP4`/`NVFP4`, `GGUF` (single & split), `EXL3`, and `FITQ`.
 
+> **GGUF note:** GGUF dead-neuron percentages are column estimates from evenly distributed sampled complete rows (never quant-block counts). Zero quant blocks are reported separately as `zero_quant_blocks` / `zero_quant_block_pct` and are not counted as dead neurons.
+
 ```bash
 # Deterministic 7-scan forensic health suite over HTTP Range (zero shards saved)
 # Emits health_summary.json & HEALTH_REPORT.md (outliers, MoE routers, quant corruption,
@@ -52,6 +54,15 @@ weight-xray health <org/repo> --out ./health-out --mode quick --max-gb 0.5
 weight-xray prune ./model --out ./model-pruned --mode exact --layout ragged --target-format nvfp4 --align 16 --dry-run
 weight-xray prune ./model --out ./model-pruned --mode exact --layout ragged --target-format nvfp4 --align 16
 weight-xray verify ./model ./model-pruned --samples 32
+
+# Prune notes:
+# - --out must be a separate directory (not the source, inside it, or its parent).
+# - Uniform output writes a single HF-loadable shard + index + config and copies
+#   auxiliary files (tokenizer, generation config, custom code) unchanged.
+# - Ragged output uses packed tensors + weight_xray_ragged_manifest.json; it is a
+#   custom layout and is not directly loadable by stock Hugging Face Transformers.
+# - verify checks sampled MLP/MoE expert blocks on synthetic Gaussian and
+#   sparse-Laplace probes; it does not load the full LM or test end-to-end logits.
 
 # Launch the Polar Studio Light local Web UI (zero Node/npm)
 weight-xray ui --port 8765
@@ -70,7 +81,7 @@ In a **3-year Mistral chronological audit** across 25 public repositories (2.12 
 | Model | Format | Exact Dead % | Near-Zero % (`rms<1e-4`) | Peak Layer | Compactable / Notes |
 |---|---|---:|---:|---:|---|
 | `mistralai/NemoChonk-Flash-422B-A24B-Preview` | MXFP4 | 17.48% (36/36 exhaustive) | n/a | L16: 75.46% | 35.10 GiB unaligned (34.27 GiB ragged-128) of 240.53 GiB ckpt (14.6%) |
-| `mistralai/NemoChonk-Nano-95B-A7B-Preview` | MXFP4 | 1.90% (28/28 exhaustive) | n/a | L05: 17.07% | 0.85 GiB unaligned (0.65 GiB ragged-128) of 58.94 GiB ckpt (1.44%) |
+| `mistralai/NemoChonk-Nano-95B-A7B-Preview` | MXFP4 | 1.90% (28/28 exhaustive; 3.3905% quick sample) | n/a | L05: 17.07% (14.11% quick) | 0.85 GiB unaligned (0.65 GiB ragged-128) of 58.94 GiB ckpt (1.44%) |
 | `mistralai/Mixtral-8x7B` .. `Mistral-Large-4-1T-A52B` | BF16 / FP8 / NVFP4 | 0.00% | 0.00% | 0.00% | 3-year Mistral chronology control (Dec 2023 to Oct 2026, all 0.0000% dead) |
 | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4` | NVFP4 | 3.12% (3.23% eff.) | n/a | L03: 81.63% eff. | 116,474 zero FP8 scale blocks (~1.69 GiB `up+down`) |
 | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | BF16 | 0.00% | 3.15% | L03: 82.10% | ~6.61 GiB `up+down` decay plateau |
@@ -98,7 +109,7 @@ To prove `weight-xray` is truly agent-ergonomic out of the box, we ran a live en
 |---|---|---:|---:|---:|---:|---|
 | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | MXFP4 (`moe_2d`) | 2 | 26.72 MB | **3.3905%** | 13.14% | Collapsed (L05 14.11%, 49.91% `-0.0` trap) |
 | `mistralai/Mixtral-8x7B-v0.1` | BF16 (`moe_2d`) | 2 | 113.20 MB | **0.0000%** | 0.00% | Clean control |
-| `unsloth/Mistral-Small-3.1-24B-Instruct-2503-GGUF` | GGUF (`Q6_K`/`Q4_K`) | 2 | 8.15 MB | **0.0000%** | 1.11% | Clean (normal quant zeros) |
+| `unsloth/Mistral-Small-3.1-24B-Instruct-2503-GGUF` | GGUF (`Q6_K`/`Q4_K`) | 2 | 8.06 MB | **0.0427%** (row-sampled columns; legacy block scan: 0.0000%) | 1.08% | Clean normal quant zeros (`zero_quant_blocks=0`) |
 
 Dogfooding with `Qwen4-35B-A3B` immediately caught two real JSON-reporting friction points, both fixed in v0.2: (1) `pruning_estimate` in `quick`/`deep` mode now extrapolates linearly across all layers and experts instead of summing only the sampled slice, and (2) `summary.json` now explicitly surfaces `mxfp4`/`nvfp4` and `weight_dtype` when packed `U8` weights carry sibling `weight_scale` tensors.
 
@@ -112,6 +123,9 @@ Dogfooding with `Qwen4-35B-A3B` immediately caught two real JSON-reporting frict
 4. **Outlier experts destroy uniform pruning savings.** On `NemoChonk-Flash-422B` (36/36 exhaustive), uniform-128 loses 48.5% of MXFP4 ragged-128 savings (`17.63 GiB` vs `34.27 GiB`); on `NemoChonk-Nano-95B` (28/28 exhaustive), uniform-128 loses 84.6% (`0.10 GiB` vs `0.65 GiB`).
 5. **Naive pooled averages over-report hot layers.** Two-stage `deep` scans escalate hot layers 4x-8x; `weight-xray` always computes strictly layer-weighted unbiased averages.
 6. **Prune BEFORE quantizing.** Quantization into `EXL3` (Hadamard rotation + trellis) or `GGUF` superblocks masks dead columns, and repacking column-major `MXFP4`/`NVFP4` shifts UE8M0/FP8 block scales (~4% relative L2 weight error), so `prune` refuses packed FP4 unless `--allow-reblock` is passed explicitly.
+7. **GGUF dead-neuron percentages are row-sampled column estimates.** Quantization blocks (32/256 contiguous input channels in one output row) are not neurons; `weight-xray` reports all-zero quant blocks separately as `zero_quant_blocks` and only counts full input-channel columns that decode to zero across sampled complete rows. Compare GGUF estimates to safetensors exhaustive numbers only with that coverage difference in mind.
+8. **`verify` is an MLP-block parity check, not full-model logits.** It compares sampled MLP/MoE expert blocks on synthetic Gaussian and sparse-Laplace probes; it does not load the causal LM or check Hugging Face end-to-end logits. Ragged prune output is a custom manifest layout, not a stock Transformers checkpoint; uniform output copies auxiliary tokenizer/config/code files unchanged.
+9. **`--max-gb` is a strict network byte cap.** Metadata, headers, and tensor ranges all count toward the cap; exceeding it returns a `budget_exceeded` health record or a CLI error. The Web UI rejects cross-origin/non-JSON scan requests.
 
 ---
 
@@ -123,8 +137,8 @@ Dogfooding with `Qwen4-35B-A3B` immediately caught two real JSON-reporting frict
 | `weight-xray health <target> --out <dir>` | 7-scan deterministic forensic health suite printing a terminal summary (`--quiet` for 1 line) and saving `health_summary.json` and `HEALTH_REPORT.md` |
 | `weight-xray audit <target> --out <dir>` | 1-command dead-neuron audit printing a terminal summary (`--quiet` for 1 line) and saving `summary.json`, `REPORT.md`, `report.html`, `dot_matrix.svg/.png` |
 | `weight-xray scan <target>` | Scan HF repo (HTTP Range), local `.safetensors`, `.gguf`, `EXL3`, or `FITQ` |
-| `weight-xray prune <dir> --out <out>` | Lossless/near-lossless compaction (`uniform`/`ragged`, `--target-format`, `--dry-run`) |
-| `weight-xray verify <orig> <pruned>` | Parity check on Gaussian + heavy-tailed sparse Laplace inputs |
+| `weight-xray prune <dir> --out <out>` | Lossless/near-lossless compaction (`uniform`/`ragged`, `--target-format`, `--dry-run`); copies auxiliary files, refuses `--out` overlapping the source |
+| `weight-xray verify <orig> <pruned>` | Sampled MLP/MoE block parity check on synthetic Gaussian + sparse Laplace probes (not full-model logits) |
 | `weight-xray report <scan.json>` | Render Polar Studio Light HTML report, SVG card, and 2D dot-matrix |
 | `weight-xray ui` | Launch localhost Web UI (`127.0.0.1:8765`, zero Node/npm) |
 
