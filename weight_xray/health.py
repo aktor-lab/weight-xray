@@ -34,6 +34,11 @@ from .formats import (
     ALLOWED_TRELLIS_DTYPES,
     E2M1_LUT,
     bf16_u16_to_f32,
+    broadcast_scale_array,
+    decode_fp8_exact,
+    decode_scale_array,
+    decode_ue8m0_to_f32,
+    infer_scale_block_size,
 )
 from .gguf import (
     DECODABLE_GGUF_TYPES,
@@ -169,38 +174,7 @@ def _escape_md_text(val: Any) -> str:
 # =====================================================================
 # Exact Numeric Decoders & Corruption Bit-Level Scanners
 # =====================================================================
-
-
-def decode_fp8_exact(arr_u8: np.ndarray, kind: str) -> np.ndarray:
-    """Decode F8_E4M3 (E4M3FN) or F8_E5M2 uint8 array to float32, preserving NaN/Inf."""
-    u = np.asarray(arr_u8, dtype=np.uint8)
-    sign = np.where((u & 0x80) != 0, np.float32(-1.0), np.float32(1.0))
-    if kind == "F8_E4M3":
-        exp = ((u >> 3) & 0x0F).astype(np.int32)
-        mant = (u & 0x07).astype(np.float32)
-        normal = np.ldexp(np.float32(1.0) + mant / np.float32(8.0), exp - 7)
-        subnormal = np.ldexp(mant / np.float32(8.0), -6)
-        val = np.where(exp == 0, subnormal, normal)
-        out = (sign * val).astype(np.float32)
-        is_nan = (u & 0x7F) == 0x7F
-        if np.any(is_nan):
-            out = np.where(is_nan, np.float32(np.nan), out)
-        return out
-    if kind == "F8_E5M2":
-        exp = ((u >> 2) & 0x1F).astype(np.int32)
-        mant = (u & 0x03).astype(np.float32)
-        normal = np.ldexp(np.float32(1.0) + mant / np.float32(4.0), exp - 15)
-        subnormal = np.ldexp(mant / np.float32(4.0), -14)
-        val = np.where(exp == 0, subnormal, normal)
-        out = (sign * val).astype(np.float32)
-        is_inf = ((u & 0x7C) == 0x7C) & ((u & 0x03) == 0)
-        is_nan = ((u & 0x7C) == 0x7C) & ((u & 0x03) != 0)
-        if np.any(is_inf):
-            out = np.where(is_inf, sign * np.float32(np.inf), out)
-        if np.any(is_nan):
-            out = np.where(is_nan, np.float32(np.nan), out)
-        return out
-    raise ValueError(f"Unsupported FP8 kind: {kind}")
+# decode_fp8_exact is imported and re-exported from .formats for single-source parity.
 
 
 def inspect_raw_corruption(
@@ -393,22 +367,9 @@ def decode_tensor_to_f32(
         vals[..., 0::2] = lo
         vals[..., 1::2] = hi
         if scale_raw is not None and scale_dtype is not None and scale_shape is not None:
-            if scale_dtype in ("U8", "I8", "F8_E8M0"):
-                sc_u8 = np.frombuffer(scale_raw, dtype=np.uint8).reshape(scale_shape)
-                sc = np.where(
-                    sc_u8 == 0xFF,
-                    np.float32(np.nan),
-                    np.ldexp(np.float32(1.0), sc_u8.astype(np.int32) - 127).astype(np.float32),
-                )
+            sc = _decode_scale_array(scale_raw, scale_dtype, scale_shape)
+            if sc is not None:
                 vals = _apply_scale_broadcast(vals, sc)
-            elif scale_dtype in ("F8_E4M3", "F8_E5M2"):
-                sc_u8 = np.frombuffer(scale_raw, dtype=np.uint8).reshape(scale_shape)
-                sc = decode_fp8_exact(sc_u8, scale_dtype)
-                vals = _apply_scale_broadcast(vals, sc)
-            else:
-                sc = _decode_scale_array(scale_raw, scale_dtype, scale_shape)
-                if sc is not None:
-                    vals = _apply_scale_broadcast(vals, sc)
         if global_scale is not None:
             vals = vals * np.float32(global_scale)
         return vals
@@ -416,58 +377,18 @@ def decode_tensor_to_f32(
 
 
 def _decode_scale_array(raw: bytes, dtype: str, shape: tuple[int, ...]) -> np.ndarray | None:
-    if dtype == "F32":
-        return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
-    if dtype == "F16":
-        return np.frombuffer(raw, dtype=np.float16).reshape(shape).astype(np.float32)
-    if dtype == "BF16":
-        return bf16_u16_to_f32(np.frombuffer(raw, dtype=np.uint16).reshape(shape))
-    if dtype in ("F8_E4M3", "F8_E5M2"):
-        return decode_fp8_exact(np.frombuffer(raw, dtype=np.uint8).reshape(shape), dtype)
-    if dtype == "F8_E8M0":
-        sc_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(shape)
-        return np.where(
-            sc_u8 == 0xFF,
-            np.float32(np.nan),
-            np.ldexp(np.float32(1.0), sc_u8.astype(np.int32) - 127).astype(np.float32),
-        )
-    return None
+    return decode_scale_array(raw, dtype, shape)
 
 
 def _apply_scale_broadcast(vals: np.ndarray, sc: np.ndarray) -> np.ndarray:
+    if sc.size == 0 or vals.size == 0:
+        return vals
     if sc.size == 1:
         return vals * np.float32(sc.reshape(-1)[0])
-    if sc.shape == vals.shape:
-        return vals * sc
-    if sc.ndim == vals.ndim:
-        ok = True
-        expanded = sc
-        for ax in range(vals.ndim):
-            if expanded.shape[ax] == vals.shape[ax]:
-                continue
-            if expanded.shape[ax] == 1:
-                continue
-            if vals.shape[ax] % expanded.shape[ax] == 0:
-                rep = vals.shape[ax] // expanded.shape[ax]
-                expanded = np.repeat(expanded, rep, axis=ax)
-            elif vals.shape[ax] < expanded.shape[ax] * 128 and expanded.shape[ax] > 1:
-                # Ceiling-padded block scale (e.g. DeepSeek 128x128 FP8 where dim not multiple of 128)
-                rep = int(math.ceil(vals.shape[ax] / expanded.shape[ax]))
-                expanded = np.repeat(expanded, rep, axis=ax)
-                sl = [slice(None)] * vals.ndim
-                sl[ax] = slice(0, vals.shape[ax])
-                expanded = expanded[tuple(sl)]
-            else:
-                ok = False
-                break
-        if ok:
-            return vals * expanded
-    if sc.ndim == 1 and vals.ndim == 2:
-        if sc.shape[0] == vals.shape[0]:
-            return vals * sc[:, None]
-        if sc.shape[0] == vals.shape[1]:
-            return vals * sc[None, :]
-    return vals
+    expanded = broadcast_scale_array(sc, vals.shape)
+    if expanded is None:
+        return vals
+    return vals * expanded
 
 
 # =====================================================================
@@ -1603,6 +1524,8 @@ def _infer_safetensors_format(
         if has_u8_scale:
             return "mxfp4"
     if has_fp8_w:
+        if has_u8_scale or plan_fmt == "mxfp8":
+            return "mxfp8"
         return "fp8"
     if any(k.endswith(".trellis") for k in weight_map):
         return "exl3"
@@ -1727,10 +1650,15 @@ def _load_matrix_sample_uncached(
         if sc_tm is not None and len(sc_tm.shape) == 3 and sc_tm.shape[0] == shape[0]:
             sc_bpe = int(_ST_DTYPE_BYTES.get(sc_tm.dtype, 1))
             sc_rows = sc_tm.shape[1]
-            if slice_rows < rows and rows % sc_rows == 0:
-                sc_rows = max(1, slice_rows // (rows // sc_rows))
-            elif slice_rows < rows and sc_rows == rows:
-                sc_rows = slice_rows
+            if slice_rows < rows:
+                if sc_rows == rows:
+                    sc_rows = slice_rows
+                elif sc_rows == 1:
+                    sc_rows = 1
+                else:
+                    blk_r = infer_scale_block_size(rows, sc_rows)
+                    if blk_r is not None:
+                        sc_rows = min(sc_rows, max(1, int(math.ceil(slice_rows / blk_r))))
             sc_cols = sc_tm.shape[2]
             sc_raw = handle.read_tensor_bytes(sc_tm, 0, sc_rows * sc_cols * sc_bpe)
             if sc_raw is not None:
@@ -1768,14 +1696,23 @@ def _load_matrix_sample_uncached(
                 sc_r, sc_c = sc_tm.shape
                 if sc_r == rows:
                     sr = slice_rows
-                elif rows % sc_r == 0 and slice_rows % (rows // sc_r) == 0:
-                    sr = slice_rows // (rows // sc_r)
+                elif sc_r == 1:
+                    sr = 1
                 else:
-                    sr = min(sc_r, int(math.ceil(slice_rows / max(1, math.ceil(rows / sc_r)))))
+                    blk_r = infer_scale_block_size(rows, sc_r)
+                    if blk_r is not None:
+                        sr = min(sc_r, max(1, int(math.ceil(slice_rows / blk_r))))
+                    else:
+                        sr = min(sc_r, int(math.ceil(slice_rows / max(1, math.ceil(rows / max(1, sc_r))))))
                 sc_raw = handle.read_tensor_bytes(sc_tm, 0, sr * sc_c * sc_bpe)
                 if sc_raw is not None:
                     sc_dt = sc_tm.dtype
                     sc_sh = (sr, sc_c)
+            elif len(sc_tm.shape) == 1 and sc_tm.shape[0] == rows:
+                sc_raw = handle.read_tensor_bytes(sc_tm, 0, slice_rows * sc_bpe)
+                if sc_raw is not None:
+                    sc_dt = sc_tm.dtype
+                    sc_sh = (slice_rows,)
             elif sc_tm.nbytes <= 65536:
                 sc_raw = handle.read_tensor_bytes(sc_tm)
                 if sc_raw is not None:

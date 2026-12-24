@@ -899,11 +899,14 @@ def scan_target(
         else:
             out_axis = _resolve_out_axis((shape[0], eff_cols), plan.hidden_size, default_axis=default_out_axis)
 
-        if fetch_scale and eff_dt in ("U8", "I8") and not row_sliced:
+        if fetch_scale and eff_dt in ("U8", "I8", "F8_E4M3", "F8_E5M2") and not row_sliced:
             skey = find_scale_key(wm, key)
             if skey:
-                s_hdrs = ensure_shard_headers([wm[skey]])
-                sc_raw, sc_dt, sc_shape = fetch_raw_and_info(skey, s_hdrs, reserved=False)
+                try:
+                    s_hdrs = ensure_shard_headers([wm[skey]])
+                    sc_raw, sc_dt, sc_shape = fetch_raw_and_info(skey, s_hdrs, reserved=False)
+                except BudgetExceededError:
+                    sc_raw = sc_dt = sc_shape = None
 
         rec = analyze_tensor(
             raw,
@@ -1217,7 +1220,13 @@ def scan_target(
             )
 
     elif plan.kind == "dense":
-        needed_shards = [wm[plan.dense_down[L]] for L in target_layers]
+        needed_shards = []
+        for L in target_layers:
+            k = plan.dense_down[L]
+            needed_shards.append(wm[k])
+            sk = find_scale_key(wm, k)
+            if sk:
+                needed_shards.append(wm[sk])
         hdrs = ensure_shard_headers(needed_shards)
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
             futs = {}
@@ -1345,14 +1354,19 @@ def scan_target(
             weight_dtype = f"NVFP4 ({primary_dtype}+{scale_dt})"
             if detected_format == "safetensors":
                 detected_format = "nvfp4"
-        elif scale_dt in ("U8", "I8"):
+        elif scale_dt in ("U8", "I8", "F8_E8M0"):
             weight_dtype = f"MXFP4 ({primary_dtype}+UE8M0)"
             if detected_format == "safetensors":
                 detected_format = "mxfp4"
         else:
             weight_dtype = f"FP4 ({primary_dtype})"
-    elif primary_dtype in ("F8_E4M3", "F8_E5M2") and detected_format == "safetensors":
-        detected_format = "fp8"
+    elif primary_dtype in ("F8_E4M3", "F8_E5M2"):
+        if scale_dt in ("U8", "I8", "F8_E8M0"):
+            weight_dtype = f"MXFP8 ({primary_dtype}+UE8M0)"
+            if detected_format == "safetensors":
+                detected_format = "mxfp8"
+        elif detected_format == "safetensors":
+            detected_format = "fp8"
 
     is_exhaustive = (
         mode == "exhaustive"

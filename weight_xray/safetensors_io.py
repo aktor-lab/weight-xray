@@ -42,6 +42,7 @@ _SAFETENSORS_TO_NP: dict[str, np.dtype] = {
     "BOOL": np.dtype("u1"),
     "F8_E4M3": np.dtype("u1"),
     "F8_E5M2": np.dtype("u1"),
+    "F8_E8M0": np.dtype("u1"),
 }
 
 _GGML_TYPE_NAMES: dict[int, str] = {

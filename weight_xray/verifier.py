@@ -550,11 +550,13 @@ def verify_pruned_model(
 
     def read_f32(root: Path, wm: dict[str, str], hdrs: dict[str, Any], key: str) -> np.ndarray:
         raw, dt, shape = read_tensor_raw(resolve_shard_path(root, wm[key]), key, header_cache=hdrs)
-        if dt in ("U8", "I8"):
+        if dt in ("U8", "I8", "F8_E4M3", "F8_E5M2"):
             scale_key = find_scale_key(wm, key)
             if scale_key is None and f"{key}_scale" in wm:
                 scale_key = f"{key}_scale"
             if scale_key is None:
+                if dt in ("F8_E4M3", "F8_E5M2"):
+                    return raw_to_f32(raw, dt, shape)
                 raise ValueError(
                     f"Packed tensor '{key}' ({dt}) has no sibling scale tensor; cannot verify parity."
                 )

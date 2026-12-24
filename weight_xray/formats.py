@@ -16,6 +16,7 @@ Also provides:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -70,6 +71,23 @@ def f32_to_bf16_u16(arr_f32: np.ndarray) -> np.ndarray:
     return ((u32 + rounding_bias) >> 16).astype(np.uint16)
 
 
+def decode_ue8m0_to_f32(arr_u8: np.ndarray) -> np.ndarray:
+    """Decode OCP UE8M0 unsigned exponent bytes to exact float32 scales.
+
+    Values 0..254 map to 2^(u8 - 127), including 0 -> exact float32 subnormal
+    2^-127, 127 -> 1.0, and 254 -> 2^127. Value 255 (0xFF) maps to NaN without
+    emitting runtime overflow warnings.
+    """
+    arr = np.asarray(arr_u8)
+    u = arr.view(np.uint8) if arr.dtype in (np.uint8, np.int8) else arr.astype(np.uint8)
+    is_nan = u == 0xFF
+    safe_exp = np.where(is_nan, np.int32(0), u.astype(np.int32) - np.int32(127))
+    scales = np.ldexp(np.float32(1.0), safe_exp).astype(np.float32)
+    if np.any(is_nan):
+        scales = np.where(is_nan, np.float32(np.nan), scales)
+    return scales
+
+
 def dequant_mxfp4(w_u8: np.ndarray, s_u8: np.ndarray) -> np.ndarray:
     """Dequantize packed MXFP4 [..., K//2] + UE8M0 [..., K//32] -> float32 [..., K]."""
     w = np.asarray(w_u8).view(np.uint8)
@@ -81,7 +99,7 @@ def dequant_mxfp4(w_u8: np.ndarray, s_u8: np.ndarray) -> np.ndarray:
     vals = np.empty((*shape[:-1], out_k), dtype=np.float32)
     vals[..., 0::2] = lo
     vals[..., 1::2] = hi
-    scales = np.ldexp(np.float32(1.0), s.astype(np.int32) - 127).astype(np.float32)
+    scales = decode_ue8m0_to_f32(s)
     scales = np.repeat(scales, 32, axis=-1)
     return vals * scales
 
@@ -121,9 +139,9 @@ def quant_mxfp4_rows(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.ascontiguousarray(packed), np.ascontiguousarray(scale_u8)
 
 
-def _decode_fp8_to_f32(arr_u8: np.ndarray, kind: str) -> np.ndarray:
-    """Decode F8_E4M3FN or F8_E5M2 uint8 array to float32."""
-    u = arr_u8.astype(np.uint8)
+def decode_fp8_exact(arr_u8: np.ndarray, kind: str) -> np.ndarray:
+    """Decode F8_E4M3 (E4M3FN) or F8_E5M2 uint8 array to float32, preserving NaN/Inf."""
+    u = np.asarray(arr_u8, dtype=np.uint8)
     sign = np.where((u & 0x80) != 0, np.float32(-1.0), np.float32(1.0))
     if kind == "F8_E4M3":
         exp = ((u >> 3) & 0x0F).astype(np.int32)
@@ -131,15 +149,141 @@ def _decode_fp8_to_f32(arr_u8: np.ndarray, kind: str) -> np.ndarray:
         normal = np.ldexp(np.float32(1.0) + mant / np.float32(8.0), exp - 7)
         subnormal = np.ldexp(mant / np.float32(8.0), -6)
         val = np.where(exp == 0, subnormal, normal)
-        return (sign * val).astype(np.float32)
+        out = (sign * val).astype(np.float32)
+        is_nan = (u & 0x7F) == 0x7F
+        if np.any(is_nan):
+            out = np.where(is_nan, np.float32(np.nan), out)
+        return out
     if kind == "F8_E5M2":
         exp = ((u >> 2) & 0x1F).astype(np.int32)
         mant = (u & 0x03).astype(np.float32)
         normal = np.ldexp(np.float32(1.0) + mant / np.float32(4.0), exp - 15)
         subnormal = np.ldexp(mant / np.float32(4.0), -14)
         val = np.where(exp == 0, subnormal, normal)
-        return (sign * val).astype(np.float32)
-    raise ValueError(f"Unknown FP8 kind: {kind}")
+        out = (sign * val).astype(np.float32)
+        is_inf = ((u & 0x7C) == 0x7C) & ((u & 0x03) == 0)
+        is_nan = ((u & 0x7C) == 0x7C) & ((u & 0x03) != 0)
+        if np.any(is_inf):
+            out = np.where(is_inf, sign * np.float32(np.inf), out)
+        if np.any(is_nan):
+            out = np.where(is_nan, np.float32(np.nan), out)
+        return out
+    raise ValueError(f"Unsupported FP8 kind: {kind}")
+
+
+def _decode_fp8_to_f32(arr_u8: np.ndarray, kind: str) -> np.ndarray:
+    """Decode F8_E4M3FN or F8_E5M2 uint8 array to float32."""
+    return decode_fp8_exact(arr_u8, kind)
+
+
+_SCALE_DTYPE_BYTES: dict[str, int] = {
+    "F32": 4,
+    "F16": 2,
+    "BF16": 2,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "F8_E8M0": 1,
+    "U8": 1,
+    "I8": 1,
+}
+
+_STANDARD_QUANT_BLOCK_SIZES = (16, 32, 64, 128, 256)
+
+
+def infer_scale_block_size(target_dim: int, scale_dim: int) -> int | None:
+    """Infer block size B >= 1 such that ceil(target_dim / B) == scale_dim.
+
+    Returns None when no valid block size exists (e.g. scale_dim > target_dim).
+    Prefers exact power-of-2 divisors, then standard hardware quant block sizes
+    (16, 32, 64, 128, 256) for ceiling-padded dimensions, then exact integer
+    divisors, then the smallest valid ceiling block size.
+    """
+    if target_dim <= 0 or scale_dim <= 0 or scale_dim > target_dim:
+        return None
+    if scale_dim == target_dim:
+        return 1
+    if scale_dim == 1:
+        return target_dim
+    lo_b = (target_dim + scale_dim - 1) // scale_dim
+    hi_b = (target_dim - 1) // (scale_dim - 1)
+    if lo_b > hi_b:
+        return None
+    if target_dim % scale_dim == 0:
+        exact = target_dim // scale_dim
+        if (exact & (exact - 1)) == 0:
+            return exact
+        for b in _STANDARD_QUANT_BLOCK_SIZES:
+            if lo_b <= b <= hi_b:
+                return b
+        return exact
+    p2 = 1 << (lo_b - 1).bit_length() if lo_b > 1 else 1
+    if lo_b <= p2 <= hi_b:
+        return p2
+    return lo_b
+
+
+def decode_scale_array(raw: bytes, dtype: str, shape: tuple[int, ...]) -> np.ndarray | None:
+    """Decode raw scale tensor bytes (F32/F16/BF16/FP8/UE8M0 U8/I8/F8_E8M0) to float32."""
+    elem_bytes = _SCALE_DTYPE_BYTES.get(dtype, 0)
+    if elem_bytes <= 0:
+        return None
+    expected_elems = 1
+    for d in shape:
+        if int(d) < 0:
+            return None
+        expected_elems *= int(d)
+    if len(raw) < expected_elems * elem_bytes:
+        return None
+    buf = raw[: expected_elems * elem_bytes]
+    shape_t = tuple(int(d) for d in shape)
+    if dtype == "F32":
+        return np.frombuffer(buf, dtype=np.float32).reshape(shape_t).copy()
+    if dtype == "F16":
+        return np.frombuffer(buf, dtype=np.float16).reshape(shape_t).astype(np.float32)
+    if dtype == "BF16":
+        return bf16_u16_to_f32(np.frombuffer(buf, dtype=np.uint16).reshape(shape_t))
+    if dtype in ("F8_E4M3", "F8_E5M2"):
+        return decode_fp8_exact(np.frombuffer(buf, dtype=np.uint8).reshape(shape_t), dtype)
+    if dtype in ("U8", "I8", "F8_E8M0"):
+        return decode_ue8m0_to_f32(np.frombuffer(buf, dtype=np.uint8).reshape(shape_t))
+    return None
+
+
+def broadcast_scale_array(sc: np.ndarray, target_shape: tuple[int, ...]) -> np.ndarray | None:
+    """Expand/broadcast a scale (or boolean scale mask) array to match target_shape.
+
+    Supports scalar/per-tensor, exact shape, 2D block scales (e.g. [1, 32],
+    [128, 128]), non-divisible ceiling-padded dimensions (repeat + slice),
+    and 1D row/col scales for 2D weights. Returns None on incompatible shapes.
+    """
+    if sc.size == 0 or any(int(d) <= 0 for d in target_shape):
+        return None
+    if sc.size == 1:
+        return sc.reshape((1,) * len(target_shape))
+    if sc.shape == target_shape:
+        return sc
+    if sc.ndim == len(target_shape):
+        expanded = sc
+        for ax in range(len(target_shape)):
+            t_d = int(target_shape[ax])
+            s_d = int(expanded.shape[ax])
+            if s_d == t_d or s_d == 1:
+                continue
+            rep = infer_scale_block_size(t_d, s_d)
+            if rep is None:
+                return None
+            expanded = np.repeat(expanded, rep, axis=ax)
+            if expanded.shape[ax] > t_d:
+                sl = [slice(None)] * len(target_shape)
+                sl[ax] = slice(0, t_d)
+                expanded = expanded[tuple(sl)]
+        return expanded
+    if sc.ndim == 1 and len(target_shape) == 2:
+        if sc.shape[0] == target_shape[0]:
+            return sc[:, None]
+        if sc.shape[0] == target_shape[1]:
+            return sc[None, :]
+    return None
 
 
 def raw_to_f32(raw_bytes: bytes, dtype: str, shape: tuple[int, ...]) -> np.ndarray:
@@ -159,9 +303,21 @@ def raw_to_f32(raw_bytes: bytes, dtype: str, shape: tuple[int, ...]) -> np.ndarr
 
 def _compute_near_stats(f32: np.ndarray, out_axis: int, rms_thresh: float) -> dict[str, Any]:
     """Compute per-neuron RMS and max_abs diagnostics along out_axis."""
-    abs_f32 = np.abs(f32)
-    max_abs = np.max(abs_f32, axis=out_axis)
-    rms = np.sqrt(np.mean(np.square(f32, dtype=np.float32), axis=out_axis, dtype=np.float64))
+    if not np.all(np.isfinite(f32)):
+        finite = np.isfinite(f32)
+        all_finite_neuron = np.all(finite, axis=out_axis)
+        safe = np.where(finite, f32, np.float32(0.0))
+        abs_f32 = np.abs(safe)
+        max_abs = np.where(all_finite_neuron, np.max(abs_f32, axis=out_axis), np.float32(np.inf))
+        rms = np.where(
+            all_finite_neuron,
+            np.sqrt(np.mean(np.square(safe, dtype=np.float32), axis=out_axis, dtype=np.float64)),
+            np.float64(np.inf),
+        )
+    else:
+        abs_f32 = np.abs(f32)
+        max_abs = np.max(abs_f32, axis=out_axis)
+        rms = np.sqrt(np.mean(np.square(f32, dtype=np.float32), axis=out_axis, dtype=np.float64))
     return {
         "rms_thresh": float(rms_thresh),
         "max_abs_lt_1e5": int(np.count_nonzero(max_abs < 1e-5)),
@@ -179,12 +335,39 @@ def _zero_scale_mask(sc_u8: np.ndarray, scale_dtype: str) -> np.ndarray:
     """
     Identify zero-valued scale blocks.
     - F8_E4M3 / F8_E5M2: +0.0 (0x00) and -0.0 (0x80) -> (u8 & 0x7F) == 0.
-    - UE8M0 / U8: unsigned exponent where 0x00 is the minimum exponent (2^-127)
+    - UE8M0 / U8 / I8 / F8_E8M0: unsigned exponent where 0x00 is the minimum exponent (2^-127)
       and 0x80 (128) is normal scale 2.0 -> sc_u8 == 0.
     """
     if scale_dtype in ("F8_E4M3", "F8_E5M2"):
         return (sc_u8 & 0x7F) == 0
     return sc_u8 == 0
+
+
+def _zero_scale_mask_from_raw(
+    scale_raw: bytes,
+    scale_dtype: str,
+    scale_shape: tuple[int, ...],
+) -> np.ndarray | None:
+    """Parse raw scale bytes into a boolean zero-scale mask without raising on truncated input."""
+    elem_bytes = _SCALE_DTYPE_BYTES.get(scale_dtype, 0)
+    if elem_bytes <= 0:
+        return None
+    expected_elems = 1
+    for d in scale_shape:
+        if int(d) < 0:
+            return None
+        expected_elems *= int(d)
+    if len(scale_raw) < expected_elems * elem_bytes:
+        return None
+    buf = scale_raw[: expected_elems * elem_bytes]
+    if scale_dtype in ("F8_E4M3", "F8_E5M2", "U8", "I8", "F8_E8M0"):
+        sc_u8 = np.frombuffer(buf, dtype=np.uint8).reshape(scale_shape)
+        return _zero_scale_mask(sc_u8, scale_dtype)
+    if scale_dtype == "F32":
+        return np.frombuffer(buf, dtype=np.float32).reshape(scale_shape) == 0.0
+    if scale_dtype in ("F16", "BF16"):
+        return (np.frombuffer(buf, dtype=np.uint16).reshape(scale_shape) & 0x7FFF) == 0
+    return None
 
 
 def analyze_tensor(
@@ -284,31 +467,36 @@ def analyze_tensor(
     eff_dead_mask = dead_mask
     eff_dead_neurons = n_dead_neurons
     if (
-        dtype in ("U8", "I8")
+        dtype in ("U8", "I8", "F8_E4M3", "F8_E5M2")
         and scale_raw is not None
         and scale_shape is not None
-        and scale_dtype in ("F8_E4M3", "F8_E5M2", "U8", "I8")
+        and scale_dtype in _SCALE_DTYPE_BYTES
     ):
         sc_shape_t = tuple(int(s) for s in scale_shape)
-        sc = np.frombuffer(scale_raw, dtype=np.uint8).reshape(sc_shape_t)
-        sc_z = _zero_scale_mask(sc, scale_dtype)
-        z_blocks = int(np.count_nonzero(sc_z))
-        tot_blocks = int(sc_z.size)
-        matched_shape = False
-        if len(sc_shape_t) == 2 and sc_shape_t[0] == eff_shape[0] and eff_shape[1] % sc_shape_t[1] == 0:
-            rep = eff_shape[1] // sc_shape_t[1]
-            sc_exp = np.repeat(sc_z, rep, axis=1)
-            eff_dead_mask = np.all(is_z | sc_exp, axis=out_axis)
-            eff_dead_neurons = int(np.count_nonzero(eff_dead_mask))
-            matched_shape = True
-        scale_stats = {
-            "scale_dtype": scale_dtype,
-            "scale_shape": list(sc_shape_t),
-            "matched_shape": matched_shape,
-            "zero_scale_blocks": z_blocks,
-            "total_scale_blocks": tot_blocks,
-            "effective_dead_neurons": eff_dead_neurons,
-        }
+        sc_z = _zero_scale_mask_from_raw(scale_raw, scale_dtype, sc_shape_t)
+        if sc_z is not None:
+            z_blocks = int(np.count_nonzero(sc_z))
+            tot_blocks = int(sc_z.size)
+            sc_z_exp = broadcast_scale_array(sc_z, eff_shape)
+            matched_shape = sc_z_exp is not None
+            if sc_z_exp is not None:
+                eff_dead_mask = np.all(is_z | sc_z_exp, axis=out_axis)
+                eff_dead_neurons = int(np.count_nonzero(eff_dead_mask))
+                if dtype in ("F8_E4M3", "F8_E5M2"):
+                    sc_f32 = decode_scale_array(scale_raw, scale_dtype, sc_shape_t)
+                    if sc_f32 is not None:
+                        sc_f32_exp = broadcast_scale_array(sc_f32, eff_shape)
+                        if sc_f32_exp is not None:
+                            fp8_f32 = decode_fp8_exact(arr, dtype) * sc_f32_exp
+                            near_stats = _compute_near_stats(fp8_f32, out_axis, rms_thresh)
+            scale_stats = {
+                "scale_dtype": scale_dtype,
+                "scale_shape": list(sc_shape_t),
+                "matched_shape": matched_shape,
+                "zero_scale_blocks": z_blocks,
+                "total_scale_blocks": tot_blocks,
+                "effective_dead_neurons": eff_dead_neurons,
+            }
 
     dead_bytes = int(round(n_dead_neurons * eff_shape[out_axis] * bpe))
     rec: dict[str, Any] = {
@@ -399,6 +587,8 @@ def summarize_records(recs: list[dict[str, Any]]) -> dict[str, Any]:
         rms_thresh = near_recs[0]["near_stats"]["rms_thresh"]
         all_rms = np.concatenate([r["near_stats"]["rms_values"] for r in near_recs])
         all_max = np.concatenate([r["near_stats"]["max_abs_values"] for r in near_recs])
+        fin_rms = all_rms[np.isfinite(all_rms)]
+        fin_max = all_max[np.isfinite(all_max)]
         out["near_zero"] = {
             "tensors": len(near_recs),
             "neurons": near_neu,
@@ -412,18 +602,18 @@ def summarize_records(recs: list[dict[str, Any]]) -> dict[str, Any]:
             "rms_lt_1e4": rms_1e4,
             "rms_lt_1e4_pct": (100.0 * rms_1e4 / near_neu) if near_neu else 0.0,
             "rms_quantiles": {
-                "min": float(np.min(all_rms)),
-                "p01": float(np.percentile(all_rms, 1)),
-                "p05": float(np.percentile(all_rms, 5)),
-                "p50": float(np.percentile(all_rms, 50)),
-                "p95": float(np.percentile(all_rms, 95)),
+                "min": float(np.min(fin_rms)) if fin_rms.size else 0.0,
+                "p01": float(np.percentile(fin_rms, 1)) if fin_rms.size else 0.0,
+                "p05": float(np.percentile(fin_rms, 5)) if fin_rms.size else 0.0,
+                "p50": float(np.percentile(fin_rms, 50)) if fin_rms.size else 0.0,
+                "p95": float(np.percentile(fin_rms, 95)) if fin_rms.size else 0.0,
             },
             "max_abs_quantiles": {
-                "min": float(np.min(all_max)),
-                "p01": float(np.percentile(all_max, 1)),
-                "p05": float(np.percentile(all_max, 5)),
-                "p50": float(np.percentile(all_max, 50)),
-                "p95": float(np.percentile(all_max, 95)),
+                "min": float(np.min(fin_max)) if fin_max.size else 0.0,
+                "p01": float(np.percentile(fin_max, 1)) if fin_max.size else 0.0,
+                "p05": float(np.percentile(fin_max, 5)) if fin_max.size else 0.0,
+                "p50": float(np.percentile(fin_max, 50)) if fin_max.size else 0.0,
+                "p95": float(np.percentile(fin_max, 95)) if fin_max.size else 0.0,
             },
         }
 
