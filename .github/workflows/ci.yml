@@ -2,16 +2,114 @@ name: tests
 
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  pytest:
-    runs-on: ubuntu-latest
+  changes:
+    name: detect changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.filter.outputs.python }}
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Checkout repository with history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          py=false
+          rs=false
+          base=""
+          head=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+            head="$PR_HEAD_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            base="$BEFORE_SHA"
+            head="$HEAD_SHA"
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null || ! git cat-file -e "${head}^{commit}" 2>/dev/null; then
+            py=true
+            rs=true
+          else
+            while IFS= read -r path; do
+              case "$path" in
+                .github/workflows/ci.yml)
+                  py=true
+                  rs=true
+                  ;;
+                weight_xray/*|tests/*|pyproject.toml|uv.lock|SKILL.md|README.md|.github/workflows/release.yml)
+                  py=true
+                  ;;
+                weight-xray-rs/*)
+                  rs=true
+                  ;;
+              esac
+            done < <(git diff --name-only "$base" "$head")
+          fi
+          echo "python=$py" >> "$GITHUB_OUTPUT"
+          echo "rust=$rs" >> "$GITHUB_OUTPUT"
+          echo "Detected changes: python=$py rust=$rs"
+
+  python:
+    name: python tests (CPU-only)
+    needs: changes
+    if: ${{ needs.changes.outputs.python == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CUDA_VISIBLE_DEVICES: ""
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - name: Run test suite
         run: uv run --with pytest --with pillow pytest -q
+
+  rust:
+    name: rust tests (weight-xray-rs)
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "weight-xray-rs -> target"
+      - name: Run cargo tests
+        run: |
+          rustc --version
+          cargo test --locked --manifest-path weight-xray-rs/Cargo.toml
+
+  hygiene:
+    uses: aktor-lab/.github/.github/workflows/public-repo-hygiene.yml@main
