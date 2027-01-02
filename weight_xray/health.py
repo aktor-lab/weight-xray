@@ -65,6 +65,7 @@ from .safetensors_io import (
 )
 
 CARD_CLASSES_GB = (16, 24, 32, 48, 96, 128)
+SPARK_2X_NODE_CAPACITY_GB = 128.0
 CONTEXT_LENGTHS = (8192, 32768, 131072)
 
 _LAYER_NUM_RE = re.compile(r"(?:^|\.)(?:layers|blocks|h|blk)\.(\d+)\.")
@@ -778,12 +779,301 @@ def randomized_svd_rank(
     }
 
 
+def _classify_tp2_replication_bucket(name: str, role: str | None = None) -> str | None:
+    """
+    Classify a tensor into a per-node replicated bucket for 2x Spark TP=2, or None (TP-sharded).
+    Replicates per node: embeddings, PLE (per-layer / n-gram embeddings), norms, LM head.
+    """
+    r = (role or "").lower()
+    nl = name.lower()
+    if r == "embedding" or any(
+        tok in nl
+        for tok in ("embed_tokens", "tok_embeddings", "token_embd", "word_embeddings", ".wte.", "wte.weight")
+    ) or nl.endswith(".embed.weight"):
+        return "embeddings"
+    if r in ("table", "table_const", "ple_proj") or any(
+        tok in nl for tok in ("ple.", "ple_", "per_layer", "ngram_embedding")
+    ):
+        return "ple"
+    if r == "norms" or any(
+        tok in nl
+        for tok in (
+            "layernorm",
+            "rmsnorm",
+            ".ln_",
+            "_norm.weight",
+            ".norm.weight",
+            "norm_weight",
+            "output_norm",
+            "final_norm",
+            "post_feedforward_layernorm",
+            "pre_feedforward_layernorm",
+        )
+    ) or nl.endswith("norm.bias"):
+        return "norms"
+    if r == "head" or "lm_head" in nl or nl == "output.weight" or nl.endswith(".unembed.weight"):
+        return "lm_head"
+    return None
+
+
+def _estimate_replicated_buckets_from_config(
+    cfg: dict[str, Any],
+    weight_bytes: int,
+    n_layers: int | None,
+    hidden_size: int | None,
+) -> dict[str, int]:
+    """
+    Conservative config-only estimate of replicated weight bytes (embeddings, PLE, norms, LM head)
+    when a tensor-level byte map is not supplied. Clamped to weight_bytes.
+    """
+    lc = cfg.get("llm_config") or cfg.get("text_config") or cfg
+    vocab = _first_int(lc, "vocab_size", "padded_vocab_size")
+    tied = bool(lc.get("tie_word_embeddings", False))
+    ple_vocab = _first_int(lc, "vocab_size_per_layer_input", "ple_vocab_size")
+    ple_dim = _first_int(lc, "hidden_size_per_layer_input", "ple_dim")
+
+    emb_b = 0
+    head_b = 0
+    ple_b = 0
+    norm_b = 0
+    if vocab and hidden_size:
+        # Assume BF16/FP16 (2 bytes/elem) for embeddings/head as conservative default
+        emb_b = int(vocab) * int(hidden_size) * 2
+        if not tied:
+            head_b = int(vocab) * int(hidden_size) * 2
+    if ple_vocab and ple_dim and n_layers:
+        ple_b = int(ple_vocab) * int(ple_dim) * int(n_layers) * 2
+    if n_layers and hidden_size:
+        # ~2 RMSNorms per layer + final norm in BF16/FP32 (~4 bytes/elem conservative)
+        norm_b = (2 * int(n_layers) + 1) * int(hidden_size) * 2
+
+    total_est = emb_b + head_b + ple_b + norm_b
+    if weight_bytes > 0 and total_est > weight_bytes:
+        scale = float(weight_bytes) / float(total_est)
+        emb_b = int(round(emb_b * scale))
+        head_b = int(round(head_b * scale))
+        ple_b = int(round(ple_b * scale))
+        norm_b = max(0, weight_bytes - emb_b - head_b - ple_b)
+    return {"embeddings": emb_b, "ple": ple_b, "norms": norm_b, "lm_head": head_b}
+
+
+def compute_2x_spark_uma_profile(
+    cfg: dict[str, Any],
+    weight_bytes: int,
+    *,
+    kv_cache_gib: dict[str, dict[str, float]] | None = None,
+    kv_estimated: bool = False,
+    n_kv_heads: int | None = None,
+    is_mla: bool = False,
+    n_layers: int | None = None,
+    hidden_size: int | None = None,
+    tensor_bytes_by_name: dict[str, int] | None = None,
+    tensor_roles_by_name: dict[str, str] | None = None,
+    node_capacities_gb: tuple[float, float] = (SPARK_2X_NODE_CAPACITY_GB, SPARK_2X_NODE_CAPACITY_GB),
+    node_overheads_gib: tuple[float, float] | None = None,
+    tp_weight_split: tuple[float, float] = (0.5, 0.5),
+    node_replicated_bytes: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """
+    Separate per-node 2x DGX Spark (128 GB UMA each, TP=2) fit model.
+
+    Rules:
+      - Replicate embeddings, PLE, norms, and LM head on EACH node (full copy per node).
+      - TP-shard all other weights across the 2 nodes (default 50/50, configurable for asymmetric splits).
+      - TP-shard KV cache across the 2 nodes by KV heads (odd >=3 splits ceil/floor asymmetrically;
+        n_kv_heads == 1 cannot be split and is replicated on each node).
+      - Evaluate each Spark node independently against its own 128 GB UMA budget; cluster fits
+        only if BOTH nodes fit individually.
+    """
+    gib = float(1024 ** 3)
+    if len(node_capacities_gb) != 2 or any(float(c) <= 0.0 for c in node_capacities_gb):
+        raise ValueError(f"node_capacities_gb must be two positive numbers, got {node_capacities_gb!r}")
+    if len(tp_weight_split) != 2 or any(float(w) < 0.0 for w in tp_weight_split) or sum(tp_weight_split) <= 0.0:
+        raise ValueError(f"tp_weight_split must be two non-negative weights with positive sum, got {tp_weight_split!r}")
+    s_sum = float(tp_weight_split[0]) + float(tp_weight_split[1])
+    w_fracs = (float(tp_weight_split[0]) / s_sum, float(tp_weight_split[1]) / s_sum)
+
+    roles_map = tensor_roles_by_name or {}
+    buckets = {"embeddings": 0, "ple": 0, "norms": 0, "lm_head": 0}
+    if tensor_bytes_by_name:
+        breakdown_source = "tensor_exact"
+        sharded_bytes = 0
+        for tname, nb in tensor_bytes_by_name.items():
+            nb_i = max(0, int(nb))
+            b = _classify_tp2_replication_bucket(tname, roles_map.get(tname))
+            if b is not None:
+                buckets[b] += nb_i
+            else:
+                sharded_bytes += nb_i
+        replicated_bytes = sum(buckets.values())
+        # Account for any container/header bytes outside tensor_bytes_by_name as sharded remainder
+        mapped_total = replicated_bytes + sharded_bytes
+        if weight_bytes > mapped_total:
+            sharded_bytes += weight_bytes - mapped_total
+    else:
+        breakdown_source = "config_estimated"
+        buckets = _estimate_replicated_buckets_from_config(cfg, weight_bytes, n_layers, hidden_size)
+        replicated_bytes = sum(buckets.values())
+        sharded_bytes = max(0, int(weight_bytes) - replicated_bytes)
+
+    # Determine per-node KV sharding fractions
+    if not kv_estimated or not kv_cache_gib:
+        kv_fracs = (0.5, 0.5)
+        kv_sharding_mode = "unavailable"
+        node_kv_heads: tuple[int | None, int | None] = (None, None)
+    elif is_mla:
+        kv_fracs = (0.5, 0.5)
+        kv_sharding_mode = "tp2_sharded_mla"
+        node_kv_heads = (None, None)
+    elif n_kv_heads is not None and n_kv_heads == 1:
+        kv_fracs = (1.0, 1.0)
+        kv_sharding_mode = "replicated_single_kv_head"
+        node_kv_heads = (1, 1)
+    elif n_kv_heads is not None and n_kv_heads >= 2:
+        h0 = (int(n_kv_heads) + 1) // 2
+        h1 = int(n_kv_heads) // 2
+        kv_fracs = (h0 / float(n_kv_heads), h1 / float(n_kv_heads))
+        kv_sharding_mode = "tp2_asymmetric_kv_heads" if h0 != h1 else "tp2_even_kv_heads"
+        node_kv_heads = (h0, h1)
+    else:
+        kv_fracs = (0.5, 0.5)
+        kv_sharding_mode = "tp2_even"
+        node_kv_heads = (None, None)
+
+    nodes: list[dict[str, Any]] = []
+    for idx in range(2):
+        cap_gb = float(node_capacities_gb[idx])
+        rep_b = int(node_replicated_bytes[idx]) if node_replicated_bytes is not None else replicated_bytes
+        sh_b = int(round(sharded_bytes * w_fracs[idx]))
+        tot_w_b = rep_b + sh_b
+        rep_gib = rep_b / gib
+        sh_gib = sh_b / gib
+        tot_w_gib = tot_w_b / gib
+
+        if node_overheads_gib is not None:
+            ov_gib = float(node_overheads_gib[idx])
+        else:
+            ov_gib = round(max(1.0, min(4.0, 0.05 * tot_w_gib + 0.5)), 3)
+
+        w_need = tot_w_gib + ov_gib
+        fits_w = bool(w_need <= cap_gb)
+
+        node_kv: dict[str, dict[str, float]] = {"bf16": {}, "fp8": {}}
+        if kv_estimated and kv_cache_gib:
+            kf = kv_fracs[idx]
+            for dt_lbl in ("bf16", "fp8"):
+                for ctx_lbl, val in (kv_cache_gib.get(dt_lbl) or {}).items():
+                    node_kv[dt_lbl][ctx_lbl] = round(float(val) * kf, 4)
+
+            need_8k_bf16 = tot_w_gib + node_kv["bf16"].get("8k", 0.0) + ov_gib
+            need_32k_bf16 = tot_w_gib + node_kv["bf16"].get("32k", 0.0) + ov_gib
+            need_128k_bf16 = tot_w_gib + node_kv["bf16"].get("128k", 0.0) + ov_gib
+            need_128k_fp8 = tot_w_gib + node_kv["fp8"].get("128k", 0.0) + ov_gib
+            fits_8k_bf16: bool | None = bool(need_8k_bf16 <= cap_gb)
+            fits_32k_bf16: bool | None = bool(need_32k_bf16 <= cap_gb)
+            fits_128k_bf16: bool | None = bool(need_128k_bf16 <= cap_gb)
+            fits_128k_fp8: bool | None = bool(need_128k_fp8 <= cap_gb)
+            hr_128k_fp8: float | None = round(cap_gb - need_128k_fp8, 3)
+            hr_128k_bf16: float | None = round(cap_gb - need_128k_bf16, 3)
+            req_map = {
+                "weights_only": round(w_need, 4),
+                "8k_bf16": round(need_8k_bf16, 4),
+                "32k_bf16": round(need_32k_bf16, 4),
+                "128k_bf16": round(need_128k_bf16, 4),
+                "128k_fp8": round(need_128k_fp8, 4),
+            }
+        else:
+            fits_8k_bf16 = None
+            fits_32k_bf16 = None
+            fits_128k_bf16 = None
+            fits_128k_fp8 = None
+            hr_128k_fp8 = None
+            hr_128k_bf16 = None
+            req_map = {"weights_only": round(w_need, 4)}
+
+        nodes.append(
+            {
+                "node_id": f"spark-{idx}",
+                "uma_capacity_gb": cap_gb,
+                "overhead_gib": round(ov_gib, 3),
+                "replicated_weights_bytes": rep_b,
+                "replicated_weights_gib": round(rep_gib, 4),
+                "replicated_buckets_gib": {k: round(v / gib, 4) for k, v in buckets.items()},
+                "sharded_weights_bytes": sh_b,
+                "sharded_weights_gib": round(sh_gib, 4),
+                "total_weights_bytes": tot_w_b,
+                "total_weights_gib": round(tot_w_gib, 4),
+                "kv_heads": node_kv_heads[idx],
+                "kv_share": round(kv_fracs[idx], 4),
+                "kv_cache_gib": node_kv,
+                "total_required_gib": req_map,
+                "fits_weights_only": fits_w,
+                "fits_8k_bf16": fits_8k_bf16,
+                "fits_32k_bf16": fits_32k_bf16,
+                "fits_128k_bf16": fits_128k_bf16,
+                "fits_128k_fp8": fits_128k_fp8,
+                "headroom_weights_only_gib": round(cap_gb - w_need, 3),
+                "headroom_128k_fp8_gib": hr_128k_fp8,
+                "headroom_128k_bf16_gib": hr_128k_bf16,
+            }
+        )
+
+    n0, n1 = nodes[0], nodes[1]
+    asymmetric = bool(
+        n0["uma_capacity_gb"] != n1["uma_capacity_gb"]
+        or n0["overhead_gib"] != n1["overhead_gib"]
+        or n0["replicated_weights_bytes"] != n1["replicated_weights_bytes"]
+        or n0["sharded_weights_bytes"] != n1["sharded_weights_bytes"]
+        or n0["kv_share"] != n1["kv_share"]
+    )
+
+    if kv_estimated and n0["headroom_128k_fp8_gib"] is not None and n1["headroom_128k_fp8_gib"] is not None:
+        bottleneck = n0["node_id"] if n0["headroom_128k_fp8_gib"] <= n1["headroom_128k_fp8_gib"] else n1["node_id"]
+        min_hr_128k_fp8: float | None = min(n0["headroom_128k_fp8_gib"], n1["headroom_128k_fp8_gib"])
+        fits_8k_bf16_all: bool | None = bool(n0["fits_8k_bf16"] and n1["fits_8k_bf16"])
+        fits_32k_bf16_all: bool | None = bool(n0["fits_32k_bf16"] and n1["fits_32k_bf16"])
+        fits_128k_bf16_all: bool | None = bool(n0["fits_128k_bf16"] and n1["fits_128k_bf16"])
+        fits_128k_fp8_all: bool | None = bool(n0["fits_128k_fp8"] and n1["fits_128k_fp8"])
+    else:
+        bottleneck = n0["node_id"] if n0["headroom_weights_only_gib"] <= n1["headroom_weights_only_gib"] else n1["node_id"]
+        min_hr_128k_fp8 = None
+        fits_8k_bf16_all = None
+        fits_32k_bf16_all = None
+        fits_128k_bf16_all = None
+        fits_128k_fp8_all = None
+
+    return {
+        "profile": "2x_spark_128gb_uma",
+        "num_nodes": 2,
+        "tp_degree": 2,
+        "node_capacities_gb": [float(node_capacities_gb[0]), float(node_capacities_gb[1])],
+        "total_cluster_uma_gb": float(node_capacities_gb[0]) + float(node_capacities_gb[1]),
+        "breakdown_source": breakdown_source,
+        "kv_sharding_mode": kv_sharding_mode,
+        "asymmetric": asymmetric,
+        "replicated_buckets_bytes": buckets,
+        "replicated_total_gib": round(replicated_bytes / gib, 4),
+        "sharded_total_gib": round(sharded_bytes / gib, 4),
+        "replication_overhead_gib": round(replicated_bytes / gib, 4),
+        "fits_weights_only": bool(n0["fits_weights_only"] and n1["fits_weights_only"]),
+        "fits_8k_bf16": fits_8k_bf16_all,
+        "fits_32k_bf16": fits_32k_bf16_all,
+        "fits_128k_bf16": fits_128k_bf16_all,
+        "fits_128k_fp8": fits_128k_fp8_all,
+        "bottleneck_node": bottleneck,
+        "min_headroom_128k_fp8_gib": min_hr_128k_fp8,
+        "nodes": nodes,
+    }
+
+
 def compute_vram_fit_receipt(
     cfg: dict[str, Any],
     weight_bytes: int,
     dtype_bytes: dict[str, int],
     weight_source: str = "header_exact",
     gguf_meta: dict[str, Any] | None = None,
+    tensor_bytes_by_name: dict[str, int] | None = None,
+    tensor_roles_by_name: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Compute exact header-only VRAM weight footprint, theoretical KV cache GiB
@@ -994,6 +1284,19 @@ def compute_vram_fit_receipt(
             f"FP8={kv_cache_gib['fp8']['128k']:.2f} GiB, mode={kv_mode})."
         )
 
+    spark_2x_uma = compute_2x_spark_uma_profile(
+        cfg=cfg,
+        weight_bytes=weight_bytes,
+        kv_cache_gib=kv_cache_gib,
+        kv_estimated=kv_estimated,
+        n_kv_heads=n_kv_heads,
+        is_mla=is_mla,
+        n_layers=n_layers,
+        hidden_size=hidden_size,
+        tensor_bytes_by_name=tensor_bytes_by_name,
+        tensor_roles_by_name=tensor_roles_by_name,
+    )
+
     return {
         "status": status,
         "metrics": {
@@ -1018,6 +1321,7 @@ def compute_vram_fit_receipt(
             "min_card_8k_bf16_gb": min_card_8k_bf16,
             "min_card_128k_fp8_gb": min_card_128k_fp8,
             "cards": cards,
+            "spark_2x_uma": spark_2x_uma,
         },
         "worst_layers": [],
         "reason": reason,
@@ -1072,6 +1376,7 @@ class _ModelHandle:
     weight_source: str
     gguf_meta: dict[str, Any] | None = None
     aux_gguf_tensors: dict[str, _TensorMeta] = field(default_factory=dict)
+    tensor_roles: dict[str, str] = field(default_factory=dict)
     local_root: Path | None = None
     local_hdr_cache: dict[str, tuple[int, dict[str, Any]]] = field(default_factory=dict)
     hf_client: HFRangeClient | None = None
@@ -1229,6 +1534,64 @@ def _pick_preferred_gguf_group(groups: list[list[str]]) -> tuple[list[str], list
     return model_groups[0], sorted(mmproj_files)
 
 
+def _open_local_fitq_handle(target_path: Path, cap_bytes: int) -> _ModelHandle:
+    from .fitq import parse_fitq_header, resolve_fitq_target
+
+    fitq_path, folder = resolve_fitq_target(target_path)
+    parsed = parse_fitq_header(fitq_path, verify_payload=False)
+    header = parsed["header"]
+    meta = header["meta"]
+    model_meta = meta.get("model") if isinstance(meta.get("model"), dict) else {}
+    cfg = model_meta.get("config") if isinstance(model_meta.get("config"), dict) else {}
+    if not cfg and folder is not None and (folder / "config.json").is_file():
+        try:
+            import json as _json
+
+            loaded = _json.loads((folder / "config.json").read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except Exception:
+            cfg = {}
+
+    tensors: dict[str, _TensorMeta] = {}
+    weight_map: dict[str, str] = {}
+    dtype_bytes: dict[str, int] = {}
+    tensor_roles: dict[str, str] = {}
+    for tname, rec in header["tensors"].items():
+        nb = sum(int(v[1]) for v in rec["parts"].values())
+        kind = str(rec["kind"])
+        dt_label = str(rec.get("code")) if "code" in rec else (
+            str(rec.get("dtype")) if kind == "exact" else kind
+        )
+        tensors[tname] = _TensorMeta(
+            name=tname,
+            dtype=dt_label,
+            shape=tuple(int(x) for x in rec["shape"]),
+            shard=fitq_path.name,
+            nbytes=nb,
+        )
+        weight_map[tname] = fitq_path.name
+        dtype_bytes[dt_label] = dtype_bytes.get(dt_label, 0) + nb
+        tensor_roles[tname] = str(rec.get("role", ""))
+
+    arch_family = str(model_meta.get("model_type") or cfg.get("model_type") or "fitq")
+    return _ModelHandle(
+        target=str(target_path),
+        source="local_fitq",
+        fmt="fitq",
+        arch_family=arch_family,
+        cfg=cfg,
+        tensors=tensors,
+        weight_map=weight_map,
+        total_weight_bytes=int(parsed["file_bytes"]),
+        dtype_bytes=dtype_bytes,
+        weight_source="fitq_container_exact",
+        tensor_roles=tensor_roles,
+        local_root=folder,
+        cap_bytes=cap_bytes,
+    )
+
+
 def _open_handle(
     target: str | Path,
     cap_bytes: int,
@@ -1325,22 +1688,27 @@ def _open_handle(
         suf = p.suffix.lower()
         if suf == ".gguf":
             return _open_local_gguf_handle(p, cap_bytes)
+        if suf == ".fitq":
+            return _open_local_fitq_handle(p, cap_bytes)
         if suf != ".safetensors":
             raise ValueError(
                 f"Unsupported binary format '{suf}' for '{p.name}'. "
-                "weight-xray health supports .safetensors (BF16/F16/F32/FP8/MXFP4/NVFP4/EXL3/FITQ) and .gguf."
+                "weight-xray health supports .safetensors (BF16/F16/F32/FP8/MXFP4/NVFP4/EXL3/FITQ), .gguf, and .fitq."
             )
     elif p.is_dir():
         has_st = any(p.glob("*.safetensors")) or (p / "model.safetensors.index.json").exists() or (p / "consolidated.safetensors.index.json").exists()
         ggufs = sorted(p.glob("*.gguf"))
+        fitqs = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() == ".fitq")
         if not has_st and ggufs:
             groups = group_split_ggufs([str(x) for x in ggufs])
             main_grp, _ = _pick_preferred_gguf_group(groups)
             return _open_local_gguf_handle(Path(main_grp[0]), cap_bytes)
-        if not has_st and not ggufs:
+        if not has_st and not ggufs and fitqs:
+            return _open_local_fitq_handle(p, cap_bytes)
+        if not has_st and not ggufs and not fitqs:
             found = [x.name for x in sorted(p.iterdir())[:8]]
             raise ValueError(
-                f"No .safetensors or .gguf files found in '{p}'. Found: {found}"
+                f"No .safetensors, .gguf, or .fitq files found in '{p}'. Found: {found}"
             )
 
     root, wm, cfg = load_local_safetensors_index(p)
@@ -2838,6 +3206,8 @@ def compute_header_vram_fit(
         dtype_bytes=handle.dtype_bytes,
         weight_source=handle.weight_source,
         gguf_meta=handle.gguf_meta,
+        tensor_bytes_by_name={k: tm.nbytes for k, tm in handle.tensors.items()} if handle.tensors else None,
+        tensor_roles_by_name=handle.tensor_roles or None,
     )
 
 
@@ -2880,6 +3250,8 @@ def run_health_suite(
             dtype_bytes=handle.dtype_bytes,
             weight_source=handle.weight_source,
             gguf_meta=handle.gguf_meta,
+            tensor_bytes_by_name={k: tm.nbytes for k, tm in handle.tensors.items()} if handle.tensors else None,
+            tensor_roles_by_name=handle.tensor_roles or None,
         )
         # Run tiny-byte checks (norms + routers) before heavier matrix slices
         c_norms = _run_check_norm_gammas(handle, mode, sampled_corruptions)
@@ -3081,6 +3453,32 @@ def render_health_markdown(report: dict[str, Any]) -> str:
                     f"| {cgb} GB | {_yn(cd.get('fits_weights_only'))} | {_yn(cd.get('fits_8k_bf16'))} | "
                     f"{_yn(cd.get('fits_32k_bf16'))} | {_yn(cd.get('fits_128k_bf16'))} | "
                     f"{_yn(cd.get('fits_128k_fp8'))} | {hr} |"
+                )
+        spark = vm.get("spark_2x_uma") or {}
+        if spark.get("nodes"):
+            lines.extend(
+                [
+                    "",
+                    "### 2x DGX Spark (2x 128 GB UMA, TP=2 Per-Node Fit)",
+                    "",
+                    f"- **Replication:** embeddings + PLE + norms + LM head replicated per node "
+                    f"({float(spark.get('replicated_total_gib', 0.0)):.2f} GiB/node, `{spark.get('breakdown_source')}`); "
+                    f"remaining weights ({float(spark.get('sharded_total_gib', 0.0)):.2f} GiB) and KV (`{spark.get('kv_sharding_mode')}`) TP-sharded.",
+                    "",
+                    "| Node | UMA Cap | Replicated Wt | Sharded Wt | Total Wt | 128K FP8 KV | Overhead | 128K FP8 Fit | Headroom |",
+                    "|---|---:|---:|---:|---:|---:|---:|---|---:|",
+                ]
+            )
+            for nd in spark["nodes"]:
+                kv128 = ((nd.get("kv_cache_gib") or {}).get("fp8") or {}).get("128k")
+                kv_s = f"{kv128:.2f} GiB" if kv128 is not None else "n/a"
+                hr = nd.get("headroom_128k_fp8_gib")
+                hr_s = f"{hr:+.2f} GiB" if hr is not None else "n/a"
+                fit_s = "YES" if nd.get("fits_128k_fp8") else ("n/a" if nd.get("fits_128k_fp8") is None else "NO")
+                lines.append(
+                    f"| `{nd['node_id']}` | {nd['uma_capacity_gb']:.0f} GB | {nd['replicated_weights_gib']:.2f} GiB | "
+                    f"{nd['sharded_weights_gib']:.2f} GiB | {nd['total_weights_gib']:.2f} GiB | {kv_s} | "
+                    f"{nd['overhead_gib']:.2f} GiB | {fit_s} | {hr_s} |"
                 )
         lines.append("")
 

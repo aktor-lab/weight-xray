@@ -3,7 +3,7 @@ name: weight-xray
 description: Deterministic 7-scan forensic health suite, dead-weight scanner, format-aware lossless pruner, and parity verifier for open-weight LLMs (CPU-only, zero full shard downloads). Use when auditing or health-checking safetensors, GGUF, EXL3, or FITQ models in 1-2 tool calls.
 ---
 
-# weight-xray v0.5.0
+# weight-xray v0.6.0
 
 Equal co-authors: Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), Aktor Lab.
 
@@ -28,7 +28,7 @@ Equal co-authors: Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), Aktor Lab.
    - `norm_gammas`: 1D RMSNorm/LayerNorm gamma explosions (`>50`), dead/negative gammas (Gemma/zero-centered `1+w` aware)
    - `effective_rank`: pure-NumPy randomized SVD stable rank & 99%-energy rank ratio
    - `aux_modules`: bundled MTP/drafter & vision/`mmproj` health (`SKIP` when absent)
-   - `vram_fit`: header-only (`<2 MB`) exact weight GiB, 8K/32K/128K KV cache (`BF16` & `FP8`, GQA/MLA/hybrid/sliding-window aware), and 16-128 GB card fit
+   - `vram_fit`: header-only (`<2 MB`) exact weight GiB, 8K/32K/128K KV cache (`BF16` & `FP8`, GQA/MLA/hybrid/sliding-window aware), 16-128 GB single-GPU card fit, and separate per-node 2x DGX Spark (128 GB UMA each, TP=2, replicating embeddings/PLE/norms/LM head per node and sharding other weights and KV)
 
 3. Run a 1-command dead-neuron audit (dead neurons, near-zero `relu2`, pruning estimates, dot-matrix card):
    ```bash
@@ -46,6 +46,14 @@ Equal co-authors: Lasse (`Maxrio9`) and Niklas Lenz (`Nipale-ai`), Aktor Lab.
    - `diff_summary.json` (`metrics`, `layers.top_regressions`, `layers.top_improvements`, `health.checks`, `vram`, `network`)
    - `DIFF_REPORT.md` (dead/near-zero deltas with strict `not measurable` preservation for `EXL3`/`FITQ`, 7-scan health transitions, header-only VRAM & 128K FP8 card-fit delta)
    - Pass `--skip-health` for a faster dead-weight + header-only VRAM diff, `--max-dead-delta <pct>` (default `0.0`) to allow bounded tolerance, and `--quiet` for 1-line CI output.
+
+5. Run a native CPU-only `.fitq` file or folder audit (zero torch conversion, fail-closed integrity):
+   ```bash
+   CUDA_VISIBLE_DEVICES="" weight-xray fitq <file.fitq_or_dir> --out <fitq_out>
+   ```
+   Outputs in `<fitq_out>`:
+   - `fitq_summary.json` (header/version, tensor/layer table, layer BPW, bit budget, size breakdown, kurtosis/metadata when present, single-GPU VRAM fit, and per-node 2x Spark 128 GB UMA profile)
+   - `FITQ_REPORT.md`
 
 Gated repos never crash batch runs without policy gates: both `health` and `audit` write `status: "gated"` cleanly and exit `0`. When any `--fail-on*` or `--strict-measurable` CI policy gate is passed (or on any `diff` error), unavailable/budget errors exit `1`.
 

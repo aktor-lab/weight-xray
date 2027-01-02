@@ -32,6 +32,7 @@ from .diff import (
     render_diff_markdown,
 )
 from .dot_matrix import render_dot_matrix_png, render_dot_matrix_svg
+from .fitq import audit_fitq, format_fitq_terminal, render_fitq_markdown
 from .formats import NOT_MEASURABLE, fmt_pct
 from .health import render_health_markdown, run_health_suite
 from .hf_range import BudgetExceededError, GatedRepoError, RepoNotFoundError, has_hf_token
@@ -656,7 +657,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         ("safetensors (opt)", _has_mod("safetensors")),
         ("torch (opt)", _has_mod("torch")),
         ("HF_TOKEN configured", "yes (value hidden)" if has_hf_token() else "no (public repos only)"),
-        ("formats supported", "safetensors (BF16/F16/F32/FP8/MXFP4/NVFP4), GGUF v2/v3, EXL3, FITQ"),
+        ("formats supported", "safetensors (BF16/F16/F32/FP8/MXFP4/NVFP4), GGUF v2/v3, EXL3, native FITQ (.fitq)"),
     ]
     print("weight-xray doctor")
     for k, v in checks:
@@ -824,6 +825,37 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_fitq(args: argparse.Namespace) -> int:
+    rep = audit_fitq(
+        args.target,
+        verify_payload=not bool(args.no_verify_payload),
+        strict_unknown=bool(args.strict_unknown),
+    )
+    out_dir = Path(args.out) if args.out else None
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "fitq_summary.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        (out_dir / "FITQ_REPORT.md").write_text(render_fitq_markdown(rep), encoding="utf-8")
+    if args.json:
+        jp = Path(args.json)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+
+    if getattr(args, "quiet", False):
+        hdr = rep["header"]
+        summ = rep["summary"]
+        spark = rep.get("spark_2x_uma") or {}
+        print(
+            f"weight-xray fitq [OK] {args.target} "
+            f"(v{hdr['container_version']}, tensors={summ['tensor_count']}, "
+            f"layers={summ['layer_count']}, bpw={summ['overall_bpw']:.4f}, "
+            f"bytes={summ['file_bytes']}, spark2x_128k_fp8={spark.get('fits_128k_fp8')})"
+        )
+    else:
+        print(format_fitq_terminal(rep, out_dir=out_dir))
+    return EXIT_OK
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     run_ui(host=args.host, port=args.port, open_browser=not args.no_open)
     return 0
@@ -839,6 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  weight-xray health mistralai/Mixtral-8x7B-v0.1 --out ./health-out --mode quick --max-gb 0.5 --fail-on fail\n"
             "  weight-xray audit mistralai/Mistral-7B-Instruct-v0.3 --out ./audit-out --fail-on-dead 1.0\n"
             "  weight-xray diff ./base ./candidate --out ./diff-out --fail-on regression\n"
+            "  weight-xray fitq ./model.fitq --out ./fitq-out\n"
             "  weight-xray scan ./model.gguf --mode quick\n"
             "  weight-xray prune ./model --out ./model-pruned --layout uniform --target-format nvfp4 --align 16 --dry-run\n"
             "  weight-xray verify ./model ./model-pruned --samples 32\n"
@@ -935,6 +968,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allowed dead/near-zero percentage-point increase before --fail-on regression triggers (default: 0.0)",
     )
     sp_diff.set_defaults(func=_cmd_diff)
+
+    sp_fitq = sub.add_parser(
+        "fitq",
+        help="Native CPU-only .fitq file/folder audit (header, layer BPW, bit budget, size breakdown, 2x Spark UMA fit)",
+    )
+    sp_fitq.add_argument("target", help="Local .fitq file or model folder containing a single *.fitq file")
+    sp_fitq.add_argument("--out", default=None, help="Optional output directory for fitq_summary.json & FITQ_REPORT.md")
+    sp_fitq.add_argument("--json", default=None, help="Optional path to write full FITQ audit JSON")
+    sp_fitq.add_argument(
+        "--no-verify-payload",
+        action="store_true",
+        help="Skip full payload gap/sha256 streaming check (header/signature/layout still fail-closed)",
+    )
+    sp_fitq.add_argument(
+        "--strict-unknown",
+        action="store_true",
+        help="Fail closed if any tensor record uses an unknown FITQ kind, code type, or dtype",
+    )
+    sp_fitq.add_argument("-q", "--quiet", action="store_true", help="Compact 1-line stdout summary for scripts/CI")
+    sp_fitq.set_defaults(func=_cmd_fitq)
 
     sp_doc = sub.add_parser("doctor", help="Check Python, optional Pillow/torch/safetensors, and HF_TOKEN presence")
     sp_doc.set_defaults(func=_cmd_doctor)

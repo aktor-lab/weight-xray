@@ -148,10 +148,10 @@ def _make_exl3_trellis_ckpt(root: Path, *, num_layers: int = 2, hidden: int = 64
 
 
 def test_version_and_release_workflow_hygiene():
-    assert weight_xray.__version__ == "0.5.0"
+    assert weight_xray.__version__ == "0.6.0"
     repo_root = Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.5.0"' in pyproject_txt
+    assert 'version = "0.6.0"' in pyproject_txt
 
     rel_wf = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "release:" in rel_wf

@@ -1,6 +1,6 @@
 ![weight-xray](assets/social-preview.png)
 
-# weight-xray v0.5.0
+# weight-xray v0.6.0
 
 **Deterministic 7-scan forensic health suite, dead-weight scanner, and lossless pruner for open-weight LLMs without downloading full shards.** Every number with a receipt.
 
@@ -49,7 +49,8 @@ For `EXL3` and `FITQ`, dead neurons are **not measurable** from the quantized we
 ```bash
 # Deterministic 7-scan forensic health suite over HTTP Range (zero shards saved)
 # Emits health_summary.json & HEALTH_REPORT.md (outliers, MoE routers, quant corruption,
-# norm gammas, effective rank, MTP/vision aux modules, header-only VRAM & 128K card fit)
+# norm gammas, effective rank, MTP/vision aux modules, header-only VRAM, 16-128 GB single-GPU
+# card fit, and separate per-node 2x DGX Spark 128 GB UMA TP=2 fit)
 weight-xray health <org/repo> --out ./health-out --mode quick --max-gb 0.5
 
 # Prune-before-quantize on a local BF16/F16/F32 checkpoint with streaming sharded output
@@ -79,6 +80,11 @@ weight-xray prune ./model --out ./model-pruned-ragged --mode exact --layout ragg
 
 # Compare a base checkpoint against a candidate (HF HTTP Range or local) under a shared byte cap
 weight-xray diff <base_repo_or_dir> <candidate_repo_or_dir> --out ./diff-out --mode quick --max-gb 0.5 --fail-on regression
+
+# Native CPU-only FITQ (.fitq) container file or folder audit (zero torch conversion)
+# Verifies FITQ v1 header, signature, weights_sha256, part layout/gaps/tensor_sha256,
+# emits per-layer BPW, bit budget, size breakdown, kurtosis/metadata, and 2x Spark 128 GB UMA fit
+weight-xray fitq ./model.fitq --out ./fitq-out
 
 # Launch the Polar Studio Light local Web UI (zero Node/npm)
 weight-xray ui --port 8765
