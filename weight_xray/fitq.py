@@ -22,11 +22,16 @@ import re
 import struct
 from typing import Any
 
+import numpy as np
+
 from . import __version__
+from .formats import NOT_MEASURABLE
 
 FITQ_MAGIC = b"FITQ"
 FITQ_CONTAINER_VERSION = 1
 FITQ_MAX_HEADER_BYTES = 128 * 1024 * 1024  # 128 MiB safety cap
+FITQ_BOUNDED_HEADER_BUDGET_BYTES = 2 * 1024 * 1024  # 2 MiB header + stats budget target
+_JSON_DEC = json.JSONDecoder()
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_SOURCE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -122,42 +127,38 @@ def _canonical_json_bytes(obj: Any) -> bytes:
     ).encode("ascii")
 
 
-def _extract_json_value_slice(raw: bytes, key_bytes: bytes) -> bytes | None:
-    """Extract the exact stored JSON value bytes for a key in a canonical JSON object."""
-    idx = raw.find(key_bytes)
-    if idx < 0:
-        return None
-    pos = idx + len(key_bytes)
-    if pos >= len(raw):
-        return None
-    ch = raw[pos : pos + 1]
-    if ch != b"{":
-        return None
-    depth = 0
-    in_str = False
-    esc = False
-    i = pos
-    n = len(raw)
-    while i < n:
-        b = raw[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif b == 0x5C:  # backslash
-                esc = True
-            elif b == 0x22:  # quote
-                in_str = False
-        else:
-            if b == 0x22:
-                in_str = True
-            elif b == 0x7B:  # '{'
-                depth += 1
-            elif b == 0x7D:  # '}'
-                depth -= 1
-                if depth == 0:
-                    return raw[pos : i + 1]
+def _ws(s: str, i: int) -> int:
+    while i < len(s) and s[i] in " \t\n\r":
         i += 1
-    return None
+    return i
+
+
+def _object_spans(s: str, i: int) -> dict[str, tuple[int, int]]:
+    """
+    Return {key: (start, end)} byte spans of member values of the JSON object at s[i]
+    (s decoded as latin-1 so character indices equal exact byte offsets).
+    Matches fitq-lab/reader2/fitq_read.py object_spans() for exact signature and weights_sha256 parity.
+    """
+    if i >= len(s) or s[i] != "{":
+        raise FitqFormatError("FITQ header span parser expected JSON object '{'")
+    out: dict[str, tuple[int, int]] = {}
+    i = _ws(s, i + 1)
+    if i < len(s) and s[i] == "}":
+        return out
+    while True:
+        key, i = _JSON_DEC.raw_decode(s, i)
+        i = _ws(s, i)
+        if i >= len(s) or s[i] != ":":
+            raise FitqFormatError("FITQ header span parser expected ':'")
+        a = _ws(s, i + 1)
+        _, b = _JSON_DEC.raw_decode(s, a)
+        out[str(key)] = (a, b)
+        i = _ws(s, b)
+        if i < len(s) and s[i] == "}":
+            return out
+        if i >= len(s) or s[i] != ",":
+            raise FitqFormatError("FITQ header span parser expected ',' or '}'")
+        i = _ws(s, i + 1)
 
 
 def resolve_fitq_target(target: str | Path) -> tuple[Path, Path | None]:
@@ -389,63 +390,51 @@ def _validate_sign_in(
         )
 
 
-def parse_fitq_header(
-    path: str | Path,
+def parse_fitq_header_bytes(
+    preamble: bytes,
+    header_raw: bytes,
+    file_size: int,
     *,
-    verify_payload: bool = False,
+    label: str = "model.fitq",
     strict_unknown: bool = False,
 ) -> dict[str, Any]:
     """
-    Parse and fail-closed validate a FITQ container header (and optionally full payload).
-
-    Returns a dict with:
-      file_path, file_bytes, container_version, header_bytes, header_json_bytes,
-      header_pad_bytes, payload_offset, payload_bytes, header, unknown_records,
-      gap_bytes, payload_verified.
+    Parse and fail-closed validate a FITQ v1 container preamble + header buffer.
+    Shared by both local files and remote HTTP Range streams; matches fitq_read.py
+    object_spans signature and weights_sha256 rules byte-for-byte.
     """
-    p = Path(path)
-    if not p.is_file():
-        raise FileNotFoundError(f"FITQ file does not exist: {p}")
+    if len(preamble) < 16:
+        raise FitqFormatError(f"Truncated FITQ preamble in '{label}'")
+    magic = preamble[:4]
+    if magic != FITQ_MAGIC:
+        raise FitqFormatError(f"Invalid FITQ magic in '{label}': got {magic!r}, expected {FITQ_MAGIC!r}")
+    container_ver, header_len = struct.unpack("<IQ", preamble[4:16])
+    if container_ver != FITQ_CONTAINER_VERSION:
+        raise FitqFormatError(
+            f"Unsupported FITQ container version {container_ver} in '{label}' (expected {FITQ_CONTAINER_VERSION})"
+        )
+    if header_len < 2 or header_len > FITQ_MAX_HEADER_BYTES:
+        raise FitqFormatError(f"Invalid FITQ header length {header_len} in '{label}'")
+    if (16 + header_len) % 64 != 0:
+        raise FitqFormatError(
+            f"Misaligned FITQ header length {header_len}: 16 + H = {16 + header_len} is not a multiple of 64"
+        )
+    if 16 + header_len > file_size:
+        raise FitqFormatError(
+            f"Truncated FITQ header in '{label}': need {16 + header_len} bytes, file has {file_size}"
+        )
+    if len(header_raw) != header_len:
+        raise FitqFormatError(f"Truncated FITQ header read in '{label}': got {len(header_raw)}, expected {header_len}")
 
-    file_size = p.stat().st_size
-    if file_size < 16:
-        raise FitqFormatError(f"Truncated FITQ file '{p.name}': size {file_size} < 16-byte preamble")
-
-    with open(p, "rb") as f:
-        preamble = f.read(16)
-        if len(preamble) < 16:
-            raise FitqFormatError(f"Truncated FITQ preamble in '{p.name}'")
-        magic = preamble[:4]
-        if magic != FITQ_MAGIC:
-            raise FitqFormatError(f"Invalid FITQ magic in '{p.name}': got {magic!r}, expected {FITQ_MAGIC!r}")
-        container_ver, header_len = struct.unpack("<IQ", preamble[4:16])
-        if container_ver != FITQ_CONTAINER_VERSION:
-            raise FitqFormatError(
-                f"Unsupported FITQ container version {container_ver} in '{p.name}' (expected {FITQ_CONTAINER_VERSION})"
-            )
-        if header_len < 2 or header_len > FITQ_MAX_HEADER_BYTES:
-            raise FitqFormatError(f"Invalid FITQ header length {header_len} in '{p.name}'")
-        if (16 + header_len) % 64 != 0:
-            raise FitqFormatError(
-                f"Misaligned FITQ header length {header_len}: 16 + H = {16 + header_len} is not a multiple of 64"
-            )
-        if 16 + header_len > file_size:
-            raise FitqFormatError(
-                f"Truncated FITQ header in '{p.name}': need {16 + header_len} bytes, file has {file_size}"
-            )
-        header_raw = f.read(header_len)
-        if len(header_raw) != header_len:
-            raise FitqFormatError(f"Truncated FITQ header read in '{p.name}'")
-
-    # Minimal ASCII-space padding check (FORMAT.md section 3.1 / 3.2)
+    # Minimal ASCII-space padding check (FORMAT.md section 3.1 / 3.2; fitq_read.py parity)
     json_raw = header_raw.rstrip(b" ")
     pad_len = header_len - len(json_raw)
-    if pad_len >= 64:
+    if _ceil64(16 + len(json_raw)) - 16 != header_len:
         raise FitqFormatError(
-            f"Non-minimal FITQ header padding in '{p.name}': {pad_len} trailing spaces (must be < 64)"
+            f"Non-minimal FITQ header padding in '{label}': {pad_len} trailing spaces for {len(json_raw)}-byte JSON"
         )
     if not json_raw or not json_raw.endswith(b"}"):
-        raise FitqFormatError(f"Malformed FITQ header in '{p.name}': JSON payload does not end with '}}'")
+        raise FitqFormatError(f"Malformed FITQ header in '{label}': JSON payload does not end with '}}'")
 
     try:
         header_text = json_raw.decode("utf-8")
@@ -487,7 +476,7 @@ def parse_fitq_header(
         if not isinstance(nv, str) or not nv:
             raise FitqFormatError(f"Invalid 'meta.names.{nk}': must be non-empty string")
 
-    # Integrity keys (FORMAT.md section 4.2.1)
+    # Integrity keys (FORMAT.md section 4.2.1; exact object_spans parity with fitq_read.py)
     sig = meta.get("signature")
     if not isinstance(sig, str) or not _HEX64_RE.match(sig):
         raise FitqFormatError("Missing or malformed 'meta.signature' (expected 64 lowercase hex digits)")
@@ -503,29 +492,21 @@ def parse_fitq_header(
         if not isinstance(hv, str) or not _HEX64_RE.match(hv):
             raise FitqFormatError(f"Malformed 'meta.tensor_sha256[{tk!r}]': expected 64 lowercase hex digits")
 
-    # Verify meta.signature over stored header bytes
-    sig_marker = b'"signature":"'
-    first_pos = json_raw.find(sig_marker)
-    if first_pos < 0 or json_raw.find(sig_marker, first_pos + 1) >= 0:
-        raise FitqFormatError('FITQ header must contain \'"signature":"\' exactly once')
-    val_start = first_pos + len(sig_marker)
-    val_end = val_start + 64
-    if val_end >= len(json_raw) or json_raw[val_start:val_end] != sig.encode("ascii") or json_raw[val_end : val_end + 1] != b'"':
-        raise FitqFormatError("FITQ header 'meta.signature' token does not match parsed signature value")
-    zeroed = json_raw[:val_start] + (b"0" * 64) + json_raw[val_end:]
+    s_latin1 = json_raw.decode("latin-1")
+    top_spans = _object_spans(s_latin1, _ws(s_latin1, 0))
+    meta_spans = _object_spans(s_latin1, top_spans["meta"][0])
+    sig_a, sig_b = meta_spans["signature"]
+    if not re.fullmatch(r'"[0-9a-f]{64}"', s_latin1[sig_a:sig_b]):
+        raise FitqFormatError("FITQ header 'meta.signature' token is not 64 lowercase hex digits")
+    zeroed = json_raw[: sig_a + 1] + (b"0" * 64) + json_raw[sig_b - 1 :]
     computed_sig = hashlib.sha256(zeroed).hexdigest()
     if computed_sig != sig:
         raise FitqFormatError(
             f"FITQ header signature mismatch: expected {sig}, computed {computed_sig}"
         )
 
-    # Verify meta.weights_sha256 over stored T and R (fallback to canonical JSON)
-    t_slice = _extract_json_value_slice(json_raw, b'"tensor_sha256":')
-    r_slice = _extract_json_value_slice(json_raw, b'"tensors":')
-    if t_slice is not None and r_slice is not None:
-        w_preimage = b'{"tensor_sha256":' + t_slice + b',"tensors":' + r_slice + b"}"
-    else:
-        w_preimage = _canonical_json_bytes({"tensor_sha256": tsha, "tensors": tensors})
+    (t0, t1), (r0, r1) = meta_spans["tensor_sha256"], top_spans["tensors"]
+    w_preimage = b'{"tensor_sha256":' + json_raw[t0:t1] + b',"tensors":' + json_raw[r0:r1] + b"}"
     computed_wsha = hashlib.sha256(w_preimage).hexdigest()
     if computed_wsha != wsha:
         raise FitqFormatError(
@@ -626,15 +607,12 @@ def parse_fitq_header(
 
     if cursor != payload_size:
         raise FitqFormatError(
-            f"FITQ payload size mismatch in '{p.name}': last part ends at {cursor}, "
+            f"FITQ payload size mismatch in '{label}': last part ends at {cursor}, "
             f"but payload is {payload_size} bytes ({payload_size - cursor} trailing bytes)"
         )
 
-    if verify_payload:
-        _verify_fitq_payload_integrity(p, payload_offset, ordered_parts, tsha)
-
     return {
-        "file_path": str(p),
+        "file_path": label,
         "file_bytes": file_size,
         "container_version": container_ver,
         "header_bytes": header_len,
@@ -645,8 +623,117 @@ def parse_fitq_header(
         "gap_bytes": gap_bytes,
         "header": header,
         "unknown_records": unknown_records,
-        "payload_verified": bool(verify_payload),
+        "ordered_parts": ordered_parts,
+        "payload_verified": False,
+        "bytes_read": 16 + header_len,
     }
+
+
+def parse_fitq_header(
+    path: str | Path,
+    *,
+    verify_payload: bool = False,
+    strict_unknown: bool = False,
+) -> dict[str, Any]:
+    """
+    Parse and fail-closed validate a local FITQ container header (and optionally full payload).
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"FITQ file does not exist: {p}")
+
+    file_size = p.stat().st_size
+    if file_size < 16:
+        raise FitqFormatError(f"Truncated FITQ file '{p.name}': size {file_size} < 16-byte preamble")
+
+    with open(p, "rb") as f:
+        preamble = f.read(16)
+        if len(preamble) < 16:
+            raise FitqFormatError(f"Truncated FITQ preamble in '{p.name}'")
+        magic = preamble[:4]
+        if magic != FITQ_MAGIC:
+            raise FitqFormatError(f"Invalid FITQ magic in '{p.name}': got {magic!r}, expected {FITQ_MAGIC!r}")
+        container_ver, header_len = struct.unpack("<IQ", preamble[4:16])
+        if container_ver != FITQ_CONTAINER_VERSION:
+            raise FitqFormatError(
+                f"Unsupported FITQ container version {container_ver} in '{p.name}' (expected {FITQ_CONTAINER_VERSION})"
+            )
+        if header_len < 2 or header_len > FITQ_MAX_HEADER_BYTES:
+            raise FitqFormatError(f"Invalid FITQ header length {header_len} in '{p.name}'")
+        if (16 + header_len) % 64 != 0:
+            raise FitqFormatError(
+                f"Misaligned FITQ header length {header_len}: 16 + H = {16 + header_len} is not a multiple of 64"
+            )
+        if 16 + header_len > file_size:
+            raise FitqFormatError(
+                f"Truncated FITQ header in '{p.name}': need {16 + header_len} bytes, file has {file_size}"
+            )
+        header_raw = f.read(header_len)
+
+    parsed = parse_fitq_header_bytes(
+        preamble,
+        header_raw,
+        file_size,
+        label=str(p),
+        strict_unknown=strict_unknown,
+    )
+    if verify_payload:
+        _verify_fitq_payload_integrity(
+            p,
+            parsed["payload_offset"],
+            parsed["ordered_parts"],
+            parsed["header"]["meta"]["tensor_sha256"],
+        )
+        parsed["payload_verified"] = True
+        parsed["bytes_read"] = file_size
+    return parsed
+
+
+def parse_fitq_remote(
+    client: Any,
+    fitq_filename: str,
+    file_size: int,
+    *,
+    strict_unknown: bool = False,
+    max_header_bytes: int = FITQ_BOUNDED_HEADER_BUDGET_BYTES,
+) -> dict[str, Any]:
+    """
+    Parse and fail-closed validate a remote FITQ container header over HTTP Range.
+    Reads ONLY bytes 0..16 and 16..16+H (strictly bounded under max_header_bytes and client.tracker).
+    """
+    if file_size < 16:
+        raise FitqFormatError(f"Truncated remote FITQ file '{fitq_filename}': size {file_size} < 16 bytes")
+    preamble = client.http_get_range_prefix(fitq_filename, 0, 16)
+    if len(preamble) < 16:
+        raise FitqFormatError(f"Truncated remote FITQ preamble in '{fitq_filename}'")
+    magic = preamble[:4]
+    if magic != FITQ_MAGIC:
+        raise FitqFormatError(f"Invalid FITQ magic in '{fitq_filename}': got {magic!r}, expected {FITQ_MAGIC!r}")
+    container_ver, header_len = struct.unpack("<IQ", preamble[4:16])
+    if container_ver != FITQ_CONTAINER_VERSION:
+        raise FitqFormatError(
+            f"Unsupported FITQ container version {container_ver} in '{fitq_filename}' (expected {FITQ_CONTAINER_VERSION})"
+        )
+    if header_len < 2 or header_len > min(FITQ_MAX_HEADER_BYTES, max_header_bytes):
+        raise FitqFormatError(
+            f"Remote FITQ header length {header_len} exceeds bounded cap {min(FITQ_MAX_HEADER_BYTES, max_header_bytes)}"
+        )
+    if (16 + header_len) % 64 != 0:
+        raise FitqFormatError(
+            f"Misaligned FITQ header length {header_len}: 16 + H = {16 + header_len} is not a multiple of 64"
+        )
+    if 16 + header_len > file_size:
+        raise FitqFormatError(
+            f"Truncated remote FITQ header in '{fitq_filename}': need {16 + header_len} bytes, file has {file_size}"
+        )
+    header_raw = client.http_get_range_prefix(fitq_filename, 16, header_len)
+    return parse_fitq_header_bytes(
+        preamble,
+        header_raw,
+        file_size,
+        label=f"{client.repo_id}/{fitq_filename}",
+        strict_unknown=strict_unknown,
+    )
 
 
 def _verify_fitq_payload_integrity(
@@ -713,14 +800,14 @@ def _load_verified_sidecar_json(
     folder: Path | None,
     filename: str,
     source_files: dict[str, Any] | None,
-) -> tuple[dict[str, Any] | None, bool]:
+) -> tuple[dict[str, Any] | None, bool, int]:
     """
     Load an optional sidecar JSON file beside a .fitq file.
     If listed in meta.source_files, fail closed on missing/mismatched size or sha256.
-    Returns (parsed_json_or_none, verified_against_source_files).
+    Returns (parsed_json_or_none, verified_against_source_files, bytes_read).
     """
     if folder is None:
-        return None, False
+        return None, False, 0
     p = folder / filename
     listed = source_files.get(filename) if isinstance(source_files, dict) else None
     if listed is not None:
@@ -728,7 +815,9 @@ def _load_verified_sidecar_json(
             raise FitqFormatError(
                 f"FITQ source_files lists '{filename}', but it is missing beside the .fitq file in '{folder}'"
             )
-        fsize, fsha = _sha256_file(p)
+        raw = p.read_bytes()
+        fsize = len(raw)
+        fsha = hashlib.sha256(raw).hexdigest()
         if fsize != int(listed["bytes"]) or fsha != str(listed["sha256"]):
             raise FitqFormatError(
                 f"FITQ sidecar '{filename}' integrity mismatch: expected "
@@ -736,18 +825,244 @@ def _load_verified_sidecar_json(
                 f"got (bytes={fsize}, sha256={fsha})"
             )
         try:
-            data = json.loads(p.read_text(encoding="utf-8"))
+            data = json.loads(raw.decode("utf-8"))
         except Exception as exc:
             raise FitqFormatError(f"Malformed JSON in FITQ sidecar '{filename}': {exc}") from exc
-        return (data if isinstance(data, dict) else None), True
+        return (data if isinstance(data, dict) else None), True, fsize
 
     if not p.is_file():
-        return None, False
+        return None, False, 0
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        raw = p.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+        return (data if isinstance(data, dict) else None), False, len(raw)
     except Exception:
-        return None, False
-    return (data if isinstance(data, dict) else None), False
+        return None, False, 0
+
+
+def _load_verified_remote_sidecar_json(
+    client: Any,
+    filename: str,
+    repo_sizes: dict[str, int],
+    source_files: dict[str, Any] | None,
+    max_sidecar_bytes: int = FITQ_BOUNDED_HEADER_BUDGET_BYTES,
+) -> tuple[dict[str, Any] | None, bool, int]:
+    """
+    Load an optional sidecar JSON file from a remote HF repo over bounded HTTP Range.
+    Fails closed if listed in meta.source_files and missing or sha256/size mismatched.
+    """
+    listed = source_files.get(filename) if isinstance(source_files, dict) else None
+    present = filename in repo_sizes
+    if listed is not None and not present:
+        raise FitqFormatError(
+            f"FITQ source_files lists '{filename}', but it is missing in remote repo '{client.repo_id}'"
+        )
+    if not present:
+        return None, False, 0
+
+    fsize = int(repo_sizes[filename])
+    if fsize <= 0 or fsize > max_sidecar_bytes:
+        if listed is not None and fsize != int(listed["bytes"]):
+            raise FitqFormatError(
+                f"FITQ remote sidecar '{filename}' size mismatch: expected {listed['bytes']}, got {fsize}"
+            )
+        return None, False, 0
+
+    raw = client.http_get_range_prefix(filename, 0, fsize)
+    if listed is not None:
+        got_sha = hashlib.sha256(raw).hexdigest()
+        if len(raw) != int(listed["bytes"]) or got_sha != str(listed["sha256"]):
+            raise FitqFormatError(
+                f"FITQ remote sidecar '{filename}' integrity mismatch: expected "
+                f"(bytes={listed['bytes']}, sha256={listed['sha256']}), "
+                f"got (bytes={len(raw)}, sha256={got_sha})"
+            )
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise FitqFormatError(f"Malformed JSON in remote FITQ sidecar '{filename}': {exc}") from exc
+        return (data if isinstance(data, dict) else None), True, len(raw)
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        return (data if isinstance(data, dict) else None), False, len(raw)
+    except Exception:
+        return None, False, len(raw)
+
+
+def _inspect_fitq_scale_health(
+    tensors: dict[str, dict[str, Any]],
+    payload_offset: int,
+    *,
+    local_path: Path | None = None,
+    range_client: Any = None,
+    remote_filename: str | None = None,
+    max_scale_bytes: int = 256 * 1024,
+) -> dict[str, Any]:
+    """
+    Bounded inspection of fp16 row scales (`s_row` for packed/plain8, `scale` for int8row/packedrow).
+    Detects NaN/Inf, exact zeros, subnormals, and extreme max/median ratios without full payload download.
+    """
+    candidates: list[tuple[str, str, int, int]] = []
+    for tname in sorted(tensors.keys()):
+        rec = tensors[tname]
+        parts = rec.get("parts") or {}
+        for pn in ("s_row", "scale"):
+            if pn in parts:
+                off, nb = int(parts[pn][0]), int(parts[pn][1])
+                if nb >= 2 and (nb % 2) == 0:
+                    candidates.append((tname, pn, off, nb))
+
+    if not candidates:
+        return {
+            "status": "SKIP",
+            "measurable": False,
+            "tensors_checked": 0,
+            "tensors_total_with_scales": 0,
+            "scales_checked": 0,
+            "nonfinite_count": 0,
+            "zero_count": 0,
+            "subnormal_count": 0,
+            "max_to_median_ratio": None,
+            "worst_tensors": [],
+            "bytes_read": 0,
+            "reason": "No s_row or scale parts present in FITQ container.",
+        }
+
+    if local_path is None and (range_client is None or not remote_filename):
+        return {
+            "status": "SKIP",
+            "measurable": False,
+            "tensors_checked": 0,
+            "tensors_total_with_scales": len(candidates),
+            "scales_checked": 0,
+            "nonfinite_count": 0,
+            "zero_count": 0,
+            "subnormal_count": 0,
+            "max_to_median_ratio": None,
+            "worst_tensors": [],
+            "bytes_read": 0,
+            "reason": "Scale health skipped (no local file or HTTP Range client provided).",
+        }
+
+    bytes_read = 0
+    tensors_checked = 0
+    scales_checked = 0
+    nonfinite_count = 0
+    zero_count = 0
+    subnormal_count = 0
+    peak_ratio = 0.0
+    per_tensor_findings: list[dict[str, Any]] = []
+
+    fh = open(local_path, "rb") if local_path is not None else None
+    try:
+        for tname, pn, off, nb in candidates:
+            if bytes_read + nb > max_scale_bytes:
+                continue
+            if range_client is not None and not range_client.tracker.can_fit(nb):
+                continue
+            if fh is not None:
+                fh.seek(payload_offset + off)
+                raw = fh.read(nb)
+            else:
+                assert range_client is not None and remote_filename is not None
+                raw = range_client.http_get_range_prefix(remote_filename, payload_offset + off, nb)
+            if len(raw) != nb:
+                continue
+            bytes_read += len(raw)
+            tensors_checked += 1
+
+            u16 = np.frombuffer(raw, dtype="<u2")
+            scales_checked += int(u16.size)
+            nf_mask = (u16 & 0x7C00) == 0x7C00
+            z_mask = (u16 & 0x7FFF) == 0
+            sub_mask = ((u16 & 0x7C00) == 0) & ((u16 & 0x03FF) != 0)
+            n_nf = int(np.count_nonzero(nf_mask))
+            n_z = int(np.count_nonzero(z_mask))
+            n_sub = int(np.count_nonzero(sub_mask))
+            nonfinite_count += n_nf
+            zero_count += n_z
+            subnormal_count += n_sub
+
+            f32 = np.frombuffer(raw, dtype="<f2").astype(np.float32)
+            finite_nz = np.abs(f32[np.isfinite(f32) & (f32 != 0.0)])
+            ratio: float | None = None
+            if finite_nz.size > 0:
+                med = float(np.median(finite_nz))
+                mx = float(np.max(finite_nz))
+                if med > 0.0:
+                    ratio = mx / med
+                    if ratio > peak_ratio:
+                        peak_ratio = ratio
+
+            if n_nf > 0 or n_z > 0 or n_sub > 0 or (ratio is not None and ratio >= 50.0):
+                per_tensor_findings.append(
+                    {
+                        "tensor": tname,
+                        "part": pn,
+                        "nonfinite": n_nf,
+                        "zero": n_z,
+                        "subnormal": n_sub,
+                        "max_to_median_ratio": round(ratio, 3) if ratio is not None else None,
+                    }
+                )
+    finally:
+        if fh is not None:
+            fh.close()
+
+    if tensors_checked == 0:
+        return {
+            "status": "SKIP",
+            "measurable": False,
+            "tensors_checked": 0,
+            "tensors_total_with_scales": len(candidates),
+            "scales_checked": 0,
+            "nonfinite_count": 0,
+            "zero_count": 0,
+            "subnormal_count": 0,
+            "max_to_median_ratio": None,
+            "worst_tensors": [],
+            "bytes_read": 0,
+            "reason": "No s_row/scale parts fit within bounded scale inspection budget.",
+        }
+
+    per_tensor_findings.sort(
+        key=lambda x: (x["nonfinite"], x["zero"], x["max_to_median_ratio"] or 0.0),
+        reverse=True,
+    )
+    if nonfinite_count > 0 or zero_count > 0:
+        status = "FAIL"
+        reason = (
+            f"Scale corruption detected across {tensors_checked}/{len(candidates)} tensors: "
+            f"nonfinite={nonfinite_count}, zero={zero_count} (FORMAT.md forbids zero/non-finite row scales)."
+        )
+    elif peak_ratio >= 100.0 or subnormal_count > 0:
+        status = "WARN"
+        reason = (
+            f"Inspected {tensors_checked}/{len(candidates)} scale parts ({scales_checked} fp16 scales): "
+            f"0 nonfinite/zero, subnormals={subnormal_count}, peak max/median={peak_ratio:.2f}x."
+        )
+    else:
+        status = "PASS"
+        reason = (
+            f"All {scales_checked} fp16 scales across {tensors_checked}/{len(candidates)} tensors are finite "
+            f"and non-zero (peak max/median={peak_ratio:.2f}x)."
+        )
+
+    return {
+        "status": status,
+        "measurable": True,
+        "tensors_checked": tensors_checked,
+        "tensors_total_with_scales": len(candidates),
+        "scales_checked": scales_checked,
+        "nonfinite_count": nonfinite_count,
+        "zero_count": zero_count,
+        "subnormal_count": subnormal_count,
+        "max_to_median_ratio": round(peak_ratio, 3) if peak_ratio > 0.0 else None,
+        "worst_tensors": per_tensor_findings[:10],
+        "bytes_read": bytes_read,
+        "reason": reason,
+    }
 
 
 def _extract_kurtosis_and_stats(
@@ -821,6 +1136,40 @@ def _extract_kurtosis_and_stats(
             "top_tensors": top_kurtosis,
         }
 
+    # Extract worst quantization errors when present in fitq_stats.json / statistics
+    error_keys = ("rel_err", "rmse", "mse", "max_abs_err", "kl", "cos_err", "err", "l2_err")
+    err_records: list[dict[str, Any]] = []
+    chosen_err_metric: str | None = None
+    for ek in error_keys:
+        found = [
+            {"tensor": tn, "metric": ek, "value": round(float(st[ek]), 6)}
+            for tn, st in per_tensor_stats.items()
+            if ek in st and _is_real(st[ek])
+        ]
+        if found:
+            found.sort(key=lambda x: x["value"], reverse=True)
+            err_records = found[:10]
+            chosen_err_metric = ek
+            break
+    if not err_records:
+        # Fallback: lowest SNR (dB) indicates worst quantization error
+        snr_found = [
+            {"tensor": tn, "metric": "snr_db", "value": round(float(st["snr_db"]), 4)}
+            for tn, st in per_tensor_stats.items()
+            if "snr_db" in st and _is_real(st["snr_db"])
+        ]
+        if snr_found:
+            snr_found.sort(key=lambda x: x["value"])
+            err_records = snr_found[:10]
+            chosen_err_metric = "snr_db"
+
+    worst_errors = {
+        "errors_present": bool(err_records),
+        "metric": chosen_err_metric,
+        "count": len(err_records),
+        "top_tensors": err_records,
+    }
+
     return {
         "kurtosis_present": bool(kurt_vals),
         "stats_present": bool(per_tensor_stats) or bool(kurt_vals),
@@ -828,6 +1177,7 @@ def _extract_kurtosis_and_stats(
         "kurtosis_summary": kurt_summary,
         "per_tensor_kurtosis": {k: round(v, 4) for k, v in sorted(per_tensor_kurtosis.items())},
         "per_tensor_stats_count": len(per_tensor_stats),
+        "worst_errors": worst_errors,
     }
 
 
@@ -849,27 +1199,122 @@ def _classify_fitq_replication_bucket(name: str, role: str) -> str | None:
     return None
 
 
+def _is_remote_fitq_repo(target: str | Path) -> bool:
+    s = str(target)
+    p = Path(s)
+    if p.exists():
+        return False
+    if s.startswith(("/", ".", "~", "\\")) or "\\" in s:
+        return False
+    if s.lower().endswith((".fitq", ".gguf", ".safetensors", ".json")):
+        return False
+    parts = [part for part in s.split("/") if part]
+    return len(parts) == 2 and all(part not in (".", "..") for part in parts)
+
+
 def audit_fitq(
     target: str | Path,
     *,
     verify_payload: bool = True,
     strict_unknown: bool = False,
+    inspect_scales: bool = True,
+    max_gb: float = 0.5,
+    revision: str = "main",
+    range_client: Any = None,
+    shared_tracker: Any = None,
 ) -> dict[str, Any]:
     """
-    Perform a complete native CPU-only forensic audit of a .fitq file or model folder.
-    Zero torch conversion; reads FITQ container header, validates integrity, and computes
-    tensor/layer tables, layer BPW, bit budget, size breakdown, and kurtosis/metadata.
+    Perform a complete native CPU-only forensic audit of a local .fitq file/folder
+    or a remote HF repo holding a single *.fitq file over bounded HTTP Range (< 2 MB header + stats).
+    Zero torch conversion; validates integrity and computes tensor/layer tables,
+    layer & per-role BPW, bit budget, size breakdown, worst errors, scale health,
+    kurtosis/metadata, honest NOT_MEASURABLE dead neurons, and 2x Spark UMA fit.
     """
-    fitq_path, folder = resolve_fitq_target(target)
-    parsed = parse_fitq_header(fitq_path, verify_payload=verify_payload, strict_unknown=strict_unknown)
+    remote_mode = range_client is not None or _is_remote_fitq_repo(target)
+    fitq_path: Path | None = None
+    folder: Path | None = None
+    remote_filename: str | None = None
+    source_label = "local_fitq"
+    header_and_stats_bytes = 0
+    total_bytes_read = 0
 
-    header = parsed["header"]
-    meta = header["meta"]
+    if remote_mode:
+        from .health import HFRangeClient, gb_to_cap_bytes
+
+        source_label = "remote_fitq_http_range"
+        cap_bytes = shared_tracker.cap if shared_tracker is not None else gb_to_cap_bytes(max_gb)
+        client = range_client if range_client is not None else HFRangeClient(
+            str(target),
+            revision=revision,
+            cap_bytes=cap_bytes,
+            tracker=shared_tracker,
+        )
+        files_with_sizes = client.list_repo_files_with_sizes(recursive=False)
+        size_map = {fn: int(sz) for fn, sz in files_with_sizes}
+        fitq_files = sorted(fn for fn in size_map if fn.lower().endswith(".fitq"))
+        if len(fitq_files) == 0:
+            raise FitqFormatError(f"No .fitq file found in remote repo '{client.repo_id}'")
+        if len(fitq_files) > 1:
+            raise FitqFormatError(
+                f"Ambiguous remote FITQ repo '{client.repo_id}': found {len(fitq_files)} *.fitq files ({fitq_files})"
+            )
+        remote_filename = fitq_files[0]
+        parsed = parse_fitq_remote(
+            client,
+            remote_filename,
+            size_map[remote_filename],
+            strict_unknown=strict_unknown,
+        )
+        header = parsed["header"]
+        meta = header["meta"]
+        source_files = meta.get("source_files") if isinstance(meta.get("source_files"), dict) else None
+        stats_sidecar, stats_verified, stats_nb = _load_verified_remote_sidecar_json(
+            client, "fitq_stats.json", size_map, source_files
+        )
+        config_sidecar, config_verified, cfg_nb = _load_verified_remote_sidecar_json(
+            client, "config.json", size_map, source_files
+        )
+        header_and_stats_bytes = int(parsed["bytes_read"]) + stats_nb + cfg_nb
+        scale_health = (
+            _inspect_fitq_scale_health(
+                header["tensors"],
+                int(parsed["payload_offset"]),
+                range_client=client,
+                remote_filename=remote_filename,
+            )
+            if inspect_scales
+            else _inspect_fitq_scale_health(header["tensors"], int(parsed["payload_offset"]))
+        )
+        total_bytes_read = header_and_stats_bytes + int(scale_health.get("bytes_read", 0))
+        file_path_str = parsed["file_path"]
+    else:
+        fitq_path, folder = resolve_fitq_target(target)
+        parsed = parse_fitq_header(fitq_path, verify_payload=verify_payload, strict_unknown=strict_unknown)
+        header = parsed["header"]
+        meta = header["meta"]
+        source_files = meta.get("source_files") if isinstance(meta.get("source_files"), dict) else None
+        stats_sidecar, stats_verified, stats_nb = _load_verified_sidecar_json(
+            folder, "fitq_stats.json", source_files
+        )
+        config_sidecar, config_verified, cfg_nb = _load_verified_sidecar_json(
+            folder, "config.json", source_files
+        )
+        header_and_stats_bytes = 16 + int(parsed["header_bytes"]) + stats_nb + cfg_nb
+        scale_health = (
+            _inspect_fitq_scale_health(
+                header["tensors"],
+                int(parsed["payload_offset"]),
+                local_path=fitq_path,
+            )
+            if inspect_scales
+            else _inspect_fitq_scale_health(header["tensors"], int(parsed["payload_offset"]))
+        )
+        total_bytes_read = int(parsed["bytes_read"]) + stats_nb + cfg_nb + (
+            0 if verify_payload else int(scale_health.get("bytes_read", 0))
+        )
+        file_path_str = str(fitq_path)
+
     tensors: dict[str, dict[str, Any]] = header["tensors"]
-    source_files = meta.get("source_files") if isinstance(meta.get("source_files"), dict) else None
-
-    stats_sidecar, stats_verified = _load_verified_sidecar_json(folder, "fitq_stats.json", source_files)
-    config_sidecar, config_verified = _load_verified_sidecar_json(folder, "config.json", source_files)
 
     model_meta = meta.get("model") if isinstance(meta.get("model"), dict) else {}
     cfg = model_meta.get("config") if isinstance(model_meta.get("config"), dict) else (config_sidecar or {})
@@ -885,6 +1330,7 @@ def audit_fitq(
     by_kind_count: dict[str, int] = {}
     by_role_bytes: dict[str, int] = {}
     by_role_elems: dict[str, int] = {}
+    by_role_count: dict[str, int] = {}
     by_code_bytes: dict[str, int] = {}
     by_code_elems: dict[str, int] = {}
     by_code_count: dict[str, int] = {}
@@ -966,6 +1412,7 @@ def audit_fitq(
 
         by_role_bytes[role] = by_role_bytes.get(role, 0) + stored_bytes
         by_role_elems[role] = by_role_elems.get(role, 0) + elems
+        by_role_count[role] = by_role_count.get(role, 0) + 1
 
         by_code_bytes[budget_bucket] = by_code_bytes.get(budget_bucket, 0) + stored_bytes
         by_code_elems[budget_bucket] = by_code_elems.get(budget_bucket, 0) + elems
@@ -1072,12 +1519,28 @@ def audit_fitq(
             }
         )
 
+    bit_budget_by_role = []
+    for rname, rbytes in sorted(by_role_bytes.items(), key=lambda kv: kv[1], reverse=True):
+        relems = by_role_elems.get(rname, 0)
+        bit_budget_by_role.append(
+            {
+                "role": rname,
+                "tensor_count": by_role_count.get(rname, 0),
+                "elements": relems,
+                "stored_bytes": rbytes,
+                "stored_gib": round(rbytes / gib, 6),
+                "share_pct": round((rbytes / max(1, file_bytes)) * 100.0, 3),
+                "effective_bpw": round((rbytes * 8.0 / relems), 4) if relems > 0 else 0.0,
+            }
+        )
+
     size_by_role = {
         r: {
             "bytes": b,
             "gib": round(b / gib, 6),
             "share_pct": round((b / max(1, file_bytes)) * 100.0, 3),
             "elements": by_role_elems.get(r, 0),
+            "effective_bpw": round((b * 8.0 / by_role_elems[r]), 4) if by_role_elems.get(r, 0) > 0 else 0.0,
         }
         for r, b in sorted(by_role_bytes.items(), key=lambda kv: kv[1], reverse=True)
     }
@@ -1137,10 +1600,26 @@ def audit_fitq(
         "tool_version": __version__,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "status": "ok",
+        "source": source_label,
         "target": str(target),
-        "file_path": str(fitq_path),
+        "file_path": file_path_str,
         "folder_path": str(folder) if folder is not None else None,
         "format": "fitq",
+        "io_stats": {
+            "source": source_label,
+            "bytes_read": int(total_bytes_read),
+            "header_and_stats_bytes": int(header_and_stats_bytes),
+            "scale_sample_bytes": int(scale_health.get("bytes_read", 0)),
+            "under_2mb_budget": bool(header_and_stats_bytes < FITQ_BOUNDED_HEADER_BUDGET_BYTES),
+        },
+        "dead_neurons": {
+            "measurable": False,
+            "value": NOT_MEASURABLE,
+            "reason": (
+                "Dead neurons are not measurable from FITQ packed trellis streams or row scales; "
+                "scan source BF16/F16/F32 weights instead."
+            ),
+        },
         "header": {
             "format": header["format"],
             "container_version": parsed["container_version"],
@@ -1173,6 +1652,7 @@ def audit_fitq(
             "overall_bpw": round(overall_bpw_all_file, 4),
             "packed_only_bpw": round(packed_only_bpw, 4) if packed_only_bpw is not None else None,
             "by_code": bit_budget_by_code,
+            "by_role": bit_budget_by_role,
             "overhead": {
                 "header_bytes": header_total_bytes,
                 "gap_bytes": gap_bytes,
@@ -1206,6 +1686,8 @@ def audit_fitq(
         "layer_table": layer_table,
         "tensor_table": tensor_rows,
         "kurtosis": kurt_info,
+        "worst_errors": kurt_info["worst_errors"],
+        "scale_health": scale_health,
         "metadata": provenance_meta,
         "vram_fit": vram_fit,
         "spark_2x_uma": spark_2x,
@@ -1259,13 +1741,13 @@ def render_fitq_markdown(report: dict[str, Any]) -> str:
             f"- **Header + Alignment Gaps:** {ov['header_bytes']:,} + {ov['gap_bytes']:,} bytes "
             f"(total overhead {ov['overhead_share_pct']:.2f}%)",
             "",
-            "| Role | Bytes | GiB | Share % |",
-            "|---|---:|---:|---:|",
+            "| Role | Bytes | GiB | Share % | Eff. BPW |",
+            "|---|---:|---:|---:|---:|",
         ]
     )
     for rname, rinfo in sb["by_role"].items():
         lines.append(
-            f"| `{rname}` | {rinfo['bytes']:,} | {rinfo['gib']:.4f} | {rinfo['share_pct']:.2f}% |"
+            f"| `{rname}` | {rinfo['bytes']:,} | {rinfo['gib']:.4f} | {rinfo['share_pct']:.2f}% | {rinfo.get('effective_bpw', 0.0):.4f} |"
         )
 
     lines.extend(
@@ -1295,6 +1777,21 @@ def render_fitq_markdown(report: dict[str, Any]) -> str:
             lines.append(f"  - `{item['tensor']}`: kurtosis={item['kurtosis']:.4f}")
     else:
         lines.append("- **Kurtosis:** not present in header or sidecar `fitq_stats.json`.")
+
+    we = report.get("worst_errors") or {}
+    if we.get("errors_present") and we.get("top_tensors"):
+        lines.append(f"- **Worst Quantization Errors (`{we.get('metric')}`):**")
+        for item in we["top_tensors"][:5]:
+            lines.append(f"  - `{item['tensor']}`: {item['metric']}={item['value']}")
+    else:
+        lines.append("- **Worst Quantization Errors:** not present in header or sidecar `fitq_stats.json`.")
+
+    sh = report.get("scale_health") or {}
+    if sh:
+        lines.append(f"- **Scale Health (`s_row`/`scale`):** `{sh.get('status')}` - {sh.get('reason')}")
+    dn = report.get("dead_neurons") or {}
+    if dn:
+        lines.append(f"- **Dead Neurons:** `{dn.get('value')}` ({dn.get('reason')})")
 
     if spark and spark.get("nodes"):
         lines.extend(

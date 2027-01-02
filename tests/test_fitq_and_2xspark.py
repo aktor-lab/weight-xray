@@ -403,9 +403,25 @@ def test_fitq_synthetic_file_and_dir_audit_full_contract(tmp_path: Path, capsys)
     assert rc_h == 0
     h_summ = json.loads((out_health / "health_summary.json").read_text(encoding="utf-8"))
     assert h_summ["format"] == "fitq"
-    assert h_summ["checks"]["vram_fit"]["metrics"]["spark_2x_uma"]["profile"] == "2x_spark_128gb_uma"
+    assert h_summ["checks"]["vram_fit"]["metrics"]["spark_2x_uma"]["profile"] == "2x128gb_spark_uma"
+    assert "2x128gb_spark_uma" in h_summ["checks"]["vram_fit"]["metrics"]["multi_node_profiles"]
     h_md = (out_health / "HEALTH_REPORT.md").read_text(encoding="utf-8")
     assert "2x DGX Spark" in h_md
+
+    # Per-role BPW, worst errors, scale health, honest dead_neurons=not measurable, io_stats < 2MB
+    assert len(rep_file["bit_budget"]["by_role"]) >= 4
+    assert all("effective_bpw" in v for v in rep_file["size_breakdown"]["by_role"].values())
+    assert rep_file["worst_errors"]["errors_present"] is True
+    assert rep_file["worst_errors"]["metric"] == "snr_db"
+    assert rep_file["worst_errors"]["top_tensors"][0]["tensor"] == "model.language_model.layers.1.mlp.experts.0.gate_up"
+    assert rep_file["scale_health"]["status"] == "PASS"
+    assert rep_file["scale_health"]["measurable"] is True
+    assert rep_file["scale_health"]["nonfinite_count"] == 0
+    assert rep_file["scale_health"]["zero_count"] == 0
+    assert rep_file["dead_neurons"]["measurable"] is False
+    assert rep_file["dead_neurons"]["value"] == "not measurable"
+    assert rep_file["io_stats"]["under_2mb_budget"] is True
+    assert rep_file["io_stats"]["header_and_stats_bytes"] < 2 * 1024 * 1024
 
 
 def test_fitq_absent_kurtosis_not_fabricated(tmp_path: Path):
@@ -544,6 +560,32 @@ def test_fitq_real_local_conformance_vectors_when_present():
         checked += 1
     assert checked >= 1
 
+    # Cross-check 100% header/signature parity against fitq_read.py when present beside vectors/
+    reader2_dir = vec_dir.parent / "reader2"
+    if (reader2_dir / "fitq_read.py").is_file():
+        import sys
+
+        added = str(reader2_dir) not in sys.path
+        if added:
+            sys.path.insert(0, str(reader2_dir))
+        try:
+            import fitq_read  # type: ignore
+
+            for name in ("rows.fitq", "ends.fitq", "drafter.fitq"):
+                fp = vec_dir / name
+                if not fp.is_file():
+                    continue
+                ref = fitq_read.FitqFile(str(fp), verify_hashes=True)
+                got = audit_fitq(fp, verify_payload=True)
+                assert got["header"]["weights_sha256"] == ref.weights_sha256
+                assert got["header"]["signature"] == ref.meta["signature"]
+                assert got["header"]["header_bytes"] == ref.H
+                assert got["summary"]["file_bytes"] == ref.size
+                assert {r["name"] for r in got["tensor_table"]} == set(ref.tensors.keys())
+        finally:
+            if added and str(reader2_dir) in sys.path:
+                sys.path.remove(str(reader2_dir))
+
 
 def test_2x_spark_uma_replication_tp_sharding_asymmetric_and_boundary_cases():
     gib = 1024 ** 3
@@ -578,7 +620,10 @@ def test_2x_spark_uma_replication_tp_sharding_asymmetric_and_boundary_cases():
     assert vf["status"] == "WARN"  # single-GPU status preserved
 
     sp = vf["metrics"]["spark_2x_uma"]
-    assert sp["profile"] == "2x_spark_128gb_uma"
+    assert sp["profile"] == "2x128gb_spark_uma"
+    assert sp["profile_alias"] == "2x_spark_128gb_uma"
+    assert sp["node_usable_uma_gib"] == [121.0, 121.0]
+    assert sp["node_roce_staging_gib"] == [2.0, 2.0]
     assert sp["breakdown_source"] == "tensor_exact"
     assert sp["replicated_total_gib"] == pytest.approx(50.0)
     assert sp["sharded_total_gib"] == pytest.approx(100.0)
@@ -586,6 +631,8 @@ def test_2x_spark_uma_replication_tp_sharding_asymmetric_and_boundary_cases():
     # Each node gets 50 GiB replicated + 50 GiB sharded = 100 GiB weights
     for nd in sp["nodes"]:
         assert nd["uma_capacity_gb"] == 128.0
+        assert nd["usable_uma_gib"] == 121.0
+        assert nd["roce_staging_gib"] == 2.0
         assert nd["replicated_weights_gib"] == pytest.approx(50.0)
         assert nd["sharded_weights_gib"] == pytest.approx(50.0)
         assert nd["total_weights_gib"] == pytest.approx(100.0)
@@ -609,21 +656,21 @@ def test_2x_spark_uma_replication_tp_sharding_asymmetric_and_boundary_cases():
         n_kv_heads=4,
         tensor_bytes_by_name=heavy_rep_tensors,
     )
-    # Per node: 95 + 30 = 125 GiB weights + 4 GiB overhead + 2 GiB KV = 131 GiB > 128 GB
+    # Per node: 95 + 30 = 125 GiB weights + 2 GiB RoCE + 4 GiB overhead + 2 GiB KV = 133 GiB > 121 GiB usable
     assert sp_fail["nodes"][0]["total_weights_gib"] == pytest.approx(125.0)
     assert sp_fail["fits_weights_only"] is False
     assert sp_fail["fits_128k_fp8"] is False
 
-    # 3. Exact boundary case: required == 128.000 GiB -> fits == True; +0.01 GiB -> fits == False
+    # 3. Exact boundary case at 121.0 GiB usable UMA (with 2.0 GiB RoCE staging)
     kv_exact = {"bf16": {"8k": 1.0, "32k": 2.0, "128k": 8.0}, "fp8": {"8k": 0.5, "32k": 1.0, "128k": 4.0}}
-    # Replicated 20 GiB + sharded 200 GiB (100/node) = 120 GiB/node + 2 GiB KV + 6 GiB overhead = 128.000 GiB
+    # Replicated 20 GiB + sharded 182 GiB (91/node) = 111 GiB/node + 2 GiB KV + 2 GiB RoCE + 6 GiB overhead = 121.000 GiB
     boundary_tensors = {
         "model.embed_tokens.weight": 20 * gib,
-        "model.layers.0.mlp.down_proj.weight": 200 * gib,
+        "model.layers.0.mlp.down_proj.weight": 182 * gib,
     }
     sp_exact = compute_2x_spark_uma_profile(
         cfg_even,
-        weight_bytes=220 * gib,
+        weight_bytes=202 * gib,
         kv_cache_gib=kv_exact,
         kv_estimated=True,
         n_kv_heads=4,
@@ -635,7 +682,7 @@ def test_2x_spark_uma_replication_tp_sharding_asymmetric_and_boundary_cases():
 
     sp_over = compute_2x_spark_uma_profile(
         cfg_even,
-        weight_bytes=220 * gib,
+        weight_bytes=202 * gib,
         kv_cache_gib=kv_exact,
         kv_estimated=True,
         n_kv_heads=4,
@@ -650,11 +697,11 @@ def test_2x_spark_uma_replication_tp_sharding_asymmetric_and_boundary_cases():
 
     # 4. Asymmetric odd KV heads (n_kv_heads=3 -> spark-0 gets 2/3, spark-1 gets 1/3)
     kv_odd = {"bf16": {"8k": 1.5, "32k": 6.0, "128k": 24.0}, "fp8": {"8k": 0.75, "32k": 3.0, "128k": 12.0}}
-    # 118 GiB weights/node + 4 GiB overhead = 122 GiB; spark-0 KV = 8 GiB -> 130 (NO); spark-1 KV = 4 GiB -> 126 (YES)
-    odd_tensors = {"model.layers.0.mlp.down_proj.weight": 236 * gib}
+    # 109 GiB weights/node + 2 GiB RoCE + 4 GiB overhead = 115 GiB; spark-0 KV = 8 GiB -> 123 (NO); spark-1 KV = 4 GiB -> 119 (YES)
+    odd_tensors = {"model.layers.0.mlp.down_proj.weight": 218 * gib}
     sp_odd = compute_2x_spark_uma_profile(
         cfg_even,
-        weight_bytes=236 * gib,
+        weight_bytes=218 * gib,
         kv_cache_gib=kv_odd,
         kv_estimated=True,
         n_kv_heads=3,
@@ -684,7 +731,7 @@ def test_2x_spark_uma_replication_tp_sharding_asymmetric_and_boundary_cases():
     assert sp_mqa["nodes"][1]["kv_share"] == pytest.approx(1.0)
     assert sp_mqa["nodes"][0]["kv_cache_gib"]["fp8"]["128k"] == pytest.approx(4.0)
 
-    # 6. Asymmetric TP weight split (0.6 / 0.4) -> spark-0 overflows, spark-1 fits
+    # 6. Asymmetric TP weight split (0.62 / 0.38) -> spark-0 overflows, spark-1 fits
     sp_asym_w = compute_2x_spark_uma_profile(
         cfg_even,
         weight_bytes=200 * gib,
@@ -729,3 +776,142 @@ def test_version_060_and_exports():
     assert hasattr(weight_xray, "audit_fitq")
     assert hasattr(weight_xray, "parse_fitq_header")
     assert hasattr(weight_xray, "compute_2x_spark_uma_profile")
+
+
+def test_2x128gb_spark_uma_240_53_vs_206_26_boundary_fixtures():
+    """
+    Brief P0-2 L4 boundary fixture:
+      - Unpruned 240.53 GiB checkpoint overflows separate 121 GiB/node usable UMA -> FAIL.
+      - Ragged-pruned 206.26 GiB checkpoint fits each 121 GiB/node usable UMA with RoCE staging + KV -> PASS.
+    """
+    gib = 1024 ** 3
+    hybrid_422b_cfg = {
+        "model_type": "qwen4_moe_text",
+        "num_hidden_layers": 36,
+        "hidden_size": 5120,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 9,
+    }
+    # Replicated embeddings + norms + lm_head = 10.0 GiB/node; remainder TP-sharded across 2 nodes
+    rep_bytes = int(round(10.0 * gib))
+    unpruned_total = int(round(240.53 * gib))
+    pruned_total = int(round(206.26 * gib))
+
+    unpruned_tensors = {
+        "model.embed_tokens.weight": int(round(4.5 * gib)),
+        "lm_head.weight": int(round(4.5 * gib)),
+        "model.norm.weight": int(round(1.0 * gib)),
+        "model.layers.0.mlp.experts.0.gate_up": unpruned_total - rep_bytes,
+    }
+    pruned_tensors = {
+        "model.embed_tokens.weight": int(round(4.5 * gib)),
+        "lm_head.weight": int(round(4.5 * gib)),
+        "model.norm.weight": int(round(1.0 * gib)),
+        "model.layers.0.mlp.experts.0.gate_up": pruned_total - rep_bytes,
+    }
+
+    vf_unpruned = compute_vram_fit_receipt(
+        hybrid_422b_cfg,
+        weight_bytes=unpruned_total,
+        dtype_bytes={"U8": unpruned_total},
+        tensor_bytes_by_name=unpruned_tensors,
+    )
+    sp_unpruned = vf_unpruned["metrics"]["multi_node_profiles"]["2x128gb_spark_uma"]
+    # Per node: 10.0 + (230.53 / 2) = 125.265 GiB weights alone > 121.0 GiB usable UMA -> FAIL
+    assert sp_unpruned["nodes"][0]["total_weights_gib"] > 121.0
+    assert sp_unpruned["fits_weights_only"] is False
+    assert sp_unpruned["fits_128k_fp8"] is False
+
+    vf_pruned = compute_vram_fit_receipt(
+        hybrid_422b_cfg,
+        weight_bytes=pruned_total,
+        dtype_bytes={"U8": pruned_total},
+        tensor_bytes_by_name=pruned_tensors,
+    )
+    sp_pruned = vf_pruned["metrics"]["multi_node_profiles"]["2x128gb_spark_uma"]
+    # Per node: 10.0 + (196.26 / 2) = 108.13 GiB weights + 2.0 GiB RoCE + 4.0 GiB overhead + 0.5625 GiB FP8 KV = 114.69 GiB <= 121.0 GiB -> PASS
+    assert sp_pruned["nodes"][0]["total_weights_gib"] == pytest.approx(108.13, abs=0.02)
+    assert sp_pruned["fits_weights_only"] is True
+    assert sp_pruned["fits_128k_fp8"] is True
+    assert sp_pruned["min_headroom_128k_fp8_gib"] > 5.0
+
+
+def test_fitq_http_range_offline_mock_under_2mb_and_scale_health(tmp_path: Path, monkeypatch):
+    """Offline mock of bounded HTTP Range FITQ header + fitq_stats.json + scale health (< 2 MB)."""
+    from weight_xray.health import ByteTracker, run_health_suite
+
+    model_dir = tmp_path / "remote_fitq_src"
+    fitq_file = _build_synthetic_fitq(model_dir / "model.fitq", include_stats_sidecar=True, include_config_sidecar=True)
+    file_blobs = {
+        "model.fitq": fitq_file.read_bytes(),
+        "fitq_stats.json": (model_dir / "fitq_stats.json").read_bytes(),
+        "config.json": (model_dir / "config.json").read_bytes(),
+    }
+
+    class _MockRangeClient:
+        def __init__(self, repo_id: str, blobs: dict[str, bytes]):
+            self.repo_id = repo_id
+            self.blobs = blobs
+            self.tracker = ByteTracker(2 * 1024 * 1024)
+            self.workers = 2
+
+        def list_repo_files_with_sizes(self, recursive: bool = False):
+            return [(k, len(v)) for k, v in sorted(self.blobs.items())]
+
+        def http_get_range_prefix(self, filename: str, offset: int, length: int, reserved: bool = False) -> bytes:
+            data = self.blobs[filename][offset : offset + length]
+            assert self.tracker.add_checked(len(data))
+            return data
+
+    mock_client = _MockRangeClient("aktor-lab/mock-fitq-model", file_blobs)
+    rep = audit_fitq("aktor-lab/mock-fitq-model", range_client=mock_client, verify_payload=False)
+    assert rep["status"] == "ok"
+    assert rep["source"] == "remote_fitq_http_range"
+    assert rep["io_stats"]["under_2mb_budget"] is True
+    assert rep["io_stats"]["header_and_stats_bytes"] < 2 * 1024 * 1024
+    assert mock_client.tracker.get() < 2 * 1024 * 1024
+    assert rep["metadata"]["fitq_stats_verified"] is True
+    assert rep["scale_health"]["status"] == "PASS"
+    assert rep["dead_neurons"]["measurable"] is False
+    assert rep["dead_neurons"]["value"] == "not measurable"
+
+    # Remote health suite using monkeypatched HFRangeClient
+    monkeypatch.setattr(
+        "weight_xray.health.HFRangeClient",
+        lambda repo_id, **kwargs: _MockRangeClient(repo_id, file_blobs),
+    )
+    hrep = run_health_suite("aktor-lab/mock-fitq-model", mode="quick", max_gb=0.05)
+    assert hrep["status"] == "ok"
+    assert hrep["source"] == "remote_fitq"
+    assert hrep["format"] == "fitq"
+    assert hrep["network_bytes_downloaded"] < 2 * 1024 * 1024
+    assert "2x128gb_spark_uma" in hrep["checks"]["vram_fit"]["metrics"]["multi_node_profiles"]
+
+    # Ambiguous remote repo with 2 *.fitq files fails closed
+    amb_client = _MockRangeClient(
+        "aktor-lab/amb-fitq",
+        {"a.fitq": file_blobs["model.fitq"], "b.fitq": file_blobs["model.fitq"]},
+    )
+    with pytest.raises(FitqFormatError, match="Ambiguous remote FITQ repo"):
+        audit_fitq("aktor-lab/amb-fitq", range_client=amb_client)
+
+    # Corrupted fp16 scale (NaN + zero in s_row) is caught by scale_health -> FAIL
+    bad_src = _build_synthetic_fitq(
+        tmp_path / "bad_scale_dir" / "model.fitq",
+        include_stats_sidecar=False,
+        include_config_sidecar=False,
+    )
+    bad_raw = bytearray(bad_src.read_bytes())
+    parsed_hdr = parse_fitq_header(bad_src, verify_payload=False)
+    pay_off = parsed_hdr["payload_offset"]
+    srow_off, _ = parsed_hdr["header"]["tensors"]["lm_head.weight"]["parts"]["s_row"]
+    # Inject fp16 NaN (0x7E00) and fp16 +0.0 (0x0000) into s_row
+    bad_raw[pay_off + srow_off : pay_off + srow_off + 4] = struct.pack("<HH", 0x7E00, 0x0000)
+    bad_file = tmp_path / "bad_scale.fitq"
+    bad_file.write_bytes(bytes(bad_raw))
+    rep_bad_scale = audit_fitq(bad_file, verify_payload=False, inspect_scales=True)
+    assert rep_bad_scale["scale_health"]["status"] == "FAIL"
+    assert rep_bad_scale["scale_health"]["nonfinite_count"] == 1
+    assert rep_bad_scale["scale_health"]["zero_count"] == 1

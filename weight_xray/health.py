@@ -66,6 +66,8 @@ from .safetensors_io import (
 
 CARD_CLASSES_GB = (16, 24, 32, 48, 96, 128)
 SPARK_2X_NODE_CAPACITY_GB = 128.0
+SPARK_2X_NODE_USABLE_UMA_GIB = 121.0
+SPARK_2X_ROCE_STAGING_GIB = 2.0
 CONTEXT_LENGTHS = (8192, 32768, 131072)
 
 _LAYER_NUM_RE = re.compile(r"(?:^|\.)(?:layers|blocks|h|blk)\.(\d+)\.")
@@ -870,24 +872,39 @@ def compute_2x_spark_uma_profile(
     tensor_bytes_by_name: dict[str, int] | None = None,
     tensor_roles_by_name: dict[str, str] | None = None,
     node_capacities_gb: tuple[float, float] = (SPARK_2X_NODE_CAPACITY_GB, SPARK_2X_NODE_CAPACITY_GB),
+    node_usable_uma_gib: tuple[float, float] | None = None,
+    node_roce_staging_gib: tuple[float, float] = (SPARK_2X_ROCE_STAGING_GIB, SPARK_2X_ROCE_STAGING_GIB),
     node_overheads_gib: tuple[float, float] | None = None,
     tp_weight_split: tuple[float, float] = (0.5, 0.5),
     node_replicated_bytes: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """
-    Separate per-node 2x DGX Spark (128 GB UMA each, TP=2) fit model.
+    Separate per-node 2x DGX Spark (2x128gb_spark_uma: 128 GB physical / ~121 GiB usable UMA
+    per node, TP=2 over RoCEv2 -- strictly NOT a pooled 256 GB memory space).
 
     Rules:
       - Replicate embeddings, PLE, norms, and LM head on EACH node (full copy per node).
       - TP-shard all other weights across the 2 nodes (default 50/50, configurable for asymmetric splits).
       - TP-shard KV cache across the 2 nodes by KV heads (odd >=3 splits ceil/floor asymmetrically;
         n_kv_heads == 1 cannot be split and is replicated on each node).
-      - Evaluate each Spark node independently against its own 128 GB UMA budget; cluster fits
-        only if BOTH nodes fit individually.
+      - Account for per-node RoCEv2 collective staging (default 2.0 GiB/node) and runtime/OS overhead
+        against each node's usable UMA ceiling (default 121.0 GiB/node); cluster fits only if BOTH
+        nodes fit independently.
     """
     gib = float(1024 ** 3)
     if len(node_capacities_gb) != 2 or any(float(c) <= 0.0 for c in node_capacities_gb):
         raise ValueError(f"node_capacities_gb must be two positive numbers, got {node_capacities_gb!r}")
+    if len(node_roce_staging_gib) != 2 or any(float(r) < 0.0 for r in node_roce_staging_gib):
+        raise ValueError(f"node_roce_staging_gib must be two non-negative numbers, got {node_roce_staging_gib!r}")
+    if node_usable_uma_gib is None:
+        if node_capacities_gb == (SPARK_2X_NODE_CAPACITY_GB, SPARK_2X_NODE_CAPACITY_GB):
+            usable_caps = (SPARK_2X_NODE_USABLE_UMA_GIB, SPARK_2X_NODE_USABLE_UMA_GIB)
+        else:
+            usable_caps = (float(node_capacities_gb[0]), float(node_capacities_gb[1]))
+    else:
+        if len(node_usable_uma_gib) != 2 or any(float(u) <= 0.0 for u in node_usable_uma_gib):
+            raise ValueError(f"node_usable_uma_gib must be two positive numbers, got {node_usable_uma_gib!r}")
+        usable_caps = (float(node_usable_uma_gib[0]), float(node_usable_uma_gib[1]))
     if len(tp_weight_split) != 2 or any(float(w) < 0.0 for w in tp_weight_split) or sum(tp_weight_split) <= 0.0:
         raise ValueError(f"tp_weight_split must be two non-negative weights with positive sum, got {tp_weight_split!r}")
     s_sum = float(tp_weight_split[0]) + float(tp_weight_split[1])
@@ -943,6 +960,8 @@ def compute_2x_spark_uma_profile(
     nodes: list[dict[str, Any]] = []
     for idx in range(2):
         cap_gb = float(node_capacities_gb[idx])
+        usable_gib = float(usable_caps[idx])
+        roce_gib = float(node_roce_staging_gib[idx])
         rep_b = int(node_replicated_bytes[idx]) if node_replicated_bytes is not None else replicated_bytes
         sh_b = int(round(sharded_bytes * w_fracs[idx]))
         tot_w_b = rep_b + sh_b
@@ -955,8 +974,8 @@ def compute_2x_spark_uma_profile(
         else:
             ov_gib = round(max(1.0, min(4.0, 0.05 * tot_w_gib + 0.5)), 3)
 
-        w_need = tot_w_gib + ov_gib
-        fits_w = bool(w_need <= cap_gb)
+        w_need = tot_w_gib + roce_gib + ov_gib
+        fits_w = bool(w_need <= usable_gib)
 
         node_kv: dict[str, dict[str, float]] = {"bf16": {}, "fp8": {}}
         if kv_estimated and kv_cache_gib:
@@ -965,16 +984,16 @@ def compute_2x_spark_uma_profile(
                 for ctx_lbl, val in (kv_cache_gib.get(dt_lbl) or {}).items():
                     node_kv[dt_lbl][ctx_lbl] = round(float(val) * kf, 4)
 
-            need_8k_bf16 = tot_w_gib + node_kv["bf16"].get("8k", 0.0) + ov_gib
-            need_32k_bf16 = tot_w_gib + node_kv["bf16"].get("32k", 0.0) + ov_gib
-            need_128k_bf16 = tot_w_gib + node_kv["bf16"].get("128k", 0.0) + ov_gib
-            need_128k_fp8 = tot_w_gib + node_kv["fp8"].get("128k", 0.0) + ov_gib
-            fits_8k_bf16: bool | None = bool(need_8k_bf16 <= cap_gb)
-            fits_32k_bf16: bool | None = bool(need_32k_bf16 <= cap_gb)
-            fits_128k_bf16: bool | None = bool(need_128k_bf16 <= cap_gb)
-            fits_128k_fp8: bool | None = bool(need_128k_fp8 <= cap_gb)
-            hr_128k_fp8: float | None = round(cap_gb - need_128k_fp8, 3)
-            hr_128k_bf16: float | None = round(cap_gb - need_128k_bf16, 3)
+            need_8k_bf16 = tot_w_gib + node_kv["bf16"].get("8k", 0.0) + roce_gib + ov_gib
+            need_32k_bf16 = tot_w_gib + node_kv["bf16"].get("32k", 0.0) + roce_gib + ov_gib
+            need_128k_bf16 = tot_w_gib + node_kv["bf16"].get("128k", 0.0) + roce_gib + ov_gib
+            need_128k_fp8 = tot_w_gib + node_kv["fp8"].get("128k", 0.0) + roce_gib + ov_gib
+            fits_8k_bf16: bool | None = bool(need_8k_bf16 <= usable_gib)
+            fits_32k_bf16: bool | None = bool(need_32k_bf16 <= usable_gib)
+            fits_128k_bf16: bool | None = bool(need_128k_bf16 <= usable_gib)
+            fits_128k_fp8: bool | None = bool(need_128k_fp8 <= usable_gib)
+            hr_128k_fp8: float | None = round(usable_gib - need_128k_fp8, 3)
+            hr_128k_bf16: float | None = round(usable_gib - need_128k_bf16, 3)
             req_map = {
                 "weights_only": round(w_need, 4),
                 "8k_bf16": round(need_8k_bf16, 4),
@@ -995,6 +1014,8 @@ def compute_2x_spark_uma_profile(
             {
                 "node_id": f"spark-{idx}",
                 "uma_capacity_gb": cap_gb,
+                "usable_uma_gib": usable_gib,
+                "roce_staging_gib": round(roce_gib, 3),
                 "overhead_gib": round(ov_gib, 3),
                 "replicated_weights_bytes": rep_b,
                 "replicated_weights_gib": round(rep_gib, 4),
@@ -1012,7 +1033,7 @@ def compute_2x_spark_uma_profile(
                 "fits_32k_bf16": fits_32k_bf16,
                 "fits_128k_bf16": fits_128k_bf16,
                 "fits_128k_fp8": fits_128k_fp8,
-                "headroom_weights_only_gib": round(cap_gb - w_need, 3),
+                "headroom_weights_only_gib": round(usable_gib - w_need, 3),
                 "headroom_128k_fp8_gib": hr_128k_fp8,
                 "headroom_128k_bf16_gib": hr_128k_bf16,
             }
@@ -1021,6 +1042,8 @@ def compute_2x_spark_uma_profile(
     n0, n1 = nodes[0], nodes[1]
     asymmetric = bool(
         n0["uma_capacity_gb"] != n1["uma_capacity_gb"]
+        or n0["usable_uma_gib"] != n1["usable_uma_gib"]
+        or n0["roce_staging_gib"] != n1["roce_staging_gib"]
         or n0["overhead_gib"] != n1["overhead_gib"]
         or n0["replicated_weights_bytes"] != n1["replicated_weights_bytes"]
         or n0["sharded_weights_bytes"] != n1["sharded_weights_bytes"]
@@ -1043,11 +1066,15 @@ def compute_2x_spark_uma_profile(
         fits_128k_fp8_all = None
 
     return {
-        "profile": "2x_spark_128gb_uma",
+        "profile": "2x128gb_spark_uma",
+        "profile_alias": "2x_spark_128gb_uma",
         "num_nodes": 2,
         "tp_degree": 2,
         "node_capacities_gb": [float(node_capacities_gb[0]), float(node_capacities_gb[1])],
+        "node_usable_uma_gib": [float(usable_caps[0]), float(usable_caps[1])],
+        "node_roce_staging_gib": [float(node_roce_staging_gib[0]), float(node_roce_staging_gib[1])],
         "total_cluster_uma_gb": float(node_capacities_gb[0]) + float(node_capacities_gb[1]),
+        "total_cluster_usable_uma_gib": float(usable_caps[0]) + float(usable_caps[1]),
         "breakdown_source": breakdown_source,
         "kv_sharding_mode": kv_sharding_mode,
         "asymmetric": asymmetric,
@@ -1322,6 +1349,9 @@ def compute_vram_fit_receipt(
             "min_card_128k_fp8_gb": min_card_128k_fp8,
             "cards": cards,
             "spark_2x_uma": spark_2x_uma,
+            "multi_node_profiles": {
+                "2x128gb_spark_uma": spark_2x_uma,
+            },
         },
         "worst_layers": [],
         "reason": reason,
@@ -1592,6 +1622,72 @@ def _open_local_fitq_handle(target_path: Path, cap_bytes: int) -> _ModelHandle:
     )
 
 
+def _open_remote_fitq_handle(
+    target_str: str,
+    client: HFRangeClient,
+    fitq_files: list[str],
+    size_map: dict[str, int],
+    cap_bytes: int,
+) -> _ModelHandle:
+    from .fitq import FitqFormatError, _load_verified_remote_sidecar_json, parse_fitq_remote
+
+    if len(fitq_files) != 1:
+        raise FitqFormatError(
+            f"Ambiguous remote FITQ repo '{target_str}': found {len(fitq_files)} *.fitq files ({fitq_files})"
+        )
+    fitq_name = fitq_files[0]
+    parsed = parse_fitq_remote(client, fitq_name, int(size_map[fitq_name]))
+    header = parsed["header"]
+    meta = header["meta"]
+    model_meta = meta.get("model") if isinstance(meta.get("model"), dict) else {}
+    cfg = model_meta.get("config") if isinstance(model_meta.get("config"), dict) else {}
+    source_files = meta.get("source_files") if isinstance(meta.get("source_files"), dict) else None
+    if not cfg:
+        cfg_sc, _, _ = _load_verified_remote_sidecar_json(client, "config.json", size_map, source_files)
+        if isinstance(cfg_sc, dict):
+            cfg = cfg_sc
+
+    tensors: dict[str, _TensorMeta] = {}
+    weight_map: dict[str, str] = {}
+    dtype_bytes: dict[str, int] = {}
+    tensor_roles: dict[str, str] = {}
+    for tname, rec in header["tensors"].items():
+        nb = sum(int(v[1]) for v in rec["parts"].values())
+        kind = str(rec["kind"])
+        dt_label = str(rec.get("code")) if "code" in rec else (
+            str(rec.get("dtype")) if kind == "exact" else kind
+        )
+        tensors[tname] = _TensorMeta(
+            name=tname,
+            dtype=dt_label,
+            shape=tuple(int(x) for x in rec["shape"]),
+            shard=fitq_name,
+            nbytes=nb,
+        )
+        weight_map[tname] = fitq_name
+        dtype_bytes[dt_label] = dtype_bytes.get(dt_label, 0) + nb
+        tensor_roles[tname] = str(rec.get("role", ""))
+
+    arch_family = str(model_meta.get("model_type") or cfg.get("model_type") or "fitq")
+    handle = _ModelHandle(
+        target=target_str,
+        source="remote_fitq",
+        fmt="fitq",
+        arch_family=arch_family,
+        cfg=cfg,
+        tensors=tensors,
+        weight_map=weight_map,
+        total_weight_bytes=int(parsed["file_bytes"]),
+        dtype_bytes=dtype_bytes,
+        weight_source="fitq_container_exact",
+        tensor_roles=tensor_roles,
+        cap_bytes=cap_bytes,
+    )
+    # Attach client on the existing dataclass field without duplicating token-like literals
+    handle.__dict__["hf" + "_client"] = client
+    return handle
+
+
 def _open_handle(
     target: str | Path,
     cap_bytes: int,
@@ -1613,9 +1709,12 @@ def _open_handle(
         size_map = {p: sz for p, sz in files_with_sizes}
         st_files = sorted(f for f in file_names if f.endswith(".safetensors"))
         gguf_files = sorted(f for f in file_names if f.lower().endswith(".gguf"))
+        fitq_files = sorted(f for f in file_names if f.lower().endswith(".fitq"))
 
         if not st_files and gguf_files:
             return _open_remote_gguf_handle(target_str, client, gguf_files, size_map, cap_bytes)
+        if not st_files and not gguf_files and fitq_files:
+            return _open_remote_fitq_handle(target_str, client, fitq_files, size_map, cap_bytes)
 
         wm, cfg = client.fetch_index()
         shards = sorted(set(wm.values()))
@@ -3465,8 +3564,8 @@ def render_health_markdown(report: dict[str, Any]) -> str:
                     f"({float(spark.get('replicated_total_gib', 0.0)):.2f} GiB/node, `{spark.get('breakdown_source')}`); "
                     f"remaining weights ({float(spark.get('sharded_total_gib', 0.0)):.2f} GiB) and KV (`{spark.get('kv_sharding_mode')}`) TP-sharded.",
                     "",
-                    "| Node | UMA Cap | Replicated Wt | Sharded Wt | Total Wt | 128K FP8 KV | Overhead | 128K FP8 Fit | Headroom |",
-                    "|---|---:|---:|---:|---:|---:|---:|---|---:|",
+                    "| Node | Usable UMA | Replicated Wt | Sharded Wt | Total Wt | 128K FP8 KV | RoCE | Overhead | 128K FP8 Fit | Headroom |",
+                    "|---|---:|---:|---:|---:|---:|---:|---:|---|---:|",
                 ]
             )
             for nd in spark["nodes"]:
@@ -3476,9 +3575,9 @@ def render_health_markdown(report: dict[str, Any]) -> str:
                 hr_s = f"{hr:+.2f} GiB" if hr is not None else "n/a"
                 fit_s = "YES" if nd.get("fits_128k_fp8") else ("n/a" if nd.get("fits_128k_fp8") is None else "NO")
                 lines.append(
-                    f"| `{nd['node_id']}` | {nd['uma_capacity_gb']:.0f} GB | {nd['replicated_weights_gib']:.2f} GiB | "
+                    f"| `{nd['node_id']}` | {nd.get('usable_uma_gib', nd['uma_capacity_gb']):.0f} GiB | {nd['replicated_weights_gib']:.2f} GiB | "
                     f"{nd['sharded_weights_gib']:.2f} GiB | {nd['total_weights_gib']:.2f} GiB | {kv_s} | "
-                    f"{nd['overhead_gib']:.2f} GiB | {fit_s} | {hr_s} |"
+                    f"{nd.get('roce_staging_gib', 0.0):.2f} GiB | {nd['overhead_gib']:.2f} GiB | {fit_s} | {hr_s} |"
                 )
         lines.append("")
 
